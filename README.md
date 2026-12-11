@@ -13,11 +13,11 @@ The three existing Overleaf MCPs ([mjyoo2/overleafmcp](https://github.com/mjyoo2
 
 The [`overleaf-workshop`](https://github.com/overleaf-workshop/overleaf-workshop) VSCode extension already uses Overleaf's Socket.IO API rather than Git, but doesn't yet emit tracked changes ([issue #94](https://github.com/overleaf-workshop/overleaf-workshop/issues/94)).
 
-`overleaf-mcp` solves both: a minimal Socket.IO 0.9 client over `fetch` + `ws@8`, plus the `meta.tc` ID seed on `applyOtUpdate` that flips Overleaf's server-side `RangesTracker` into track-changes mode.
+`overleaf-mcp` solves both: a minimal Socket.IO 0.9 client over `fetch` + `ws@8`, plus the `meta.tc` ID seed on `applyOtUpdate` that flips Overleaf's server-side `RangesTracker` into track-changes mode. Overleaf strictly validates outbound update metadata: clients send only `meta.tc`; fields such as `source` and `user_id` are added by the server to inbound updates.
 
 ## Status
 
-Working end-to-end against `overleaf.com` — 16 tools, tracked-changes edits and review-panel comments both verified. Published on npm as [`@netique/overleaf-mcp`](https://www.npmjs.com/package/@netique/overleaf-mcp).
+This fork integrates the upstream v0.4.0 project, history, file, search, tracking and page tools. Run `overleaf help` for the CLI commands.
 
 ## Tools
 
@@ -28,18 +28,24 @@ Working end-to-end against `overleaf.com` — 16 tools, tracked-changes edits an
 | `open_project` | Joins a project's real-time session and caches its file tree. Returns rich metadata: `root_doc_path`, `compiler`, `spell_check_language`, `public_access_level`, owner + members (with privileges), and whether track-changes is on for your user. |
 | `list_files` | Lists the file tree of the open project (cached, no network). Filter by `kind` and `path_contains`. |
 | `read_file` | Reads a doc (returns text + OT version + a summary of tracked changes / comments) or a binary file (base64 + MIME). `path` is optional — defaults to the project's root doc. |
-| `edit_file` | Replaces a doc's contents. Computes a minimal diff via `diff-match-patch`, submits it as an OT operation, and adds `meta.tc` so the edit lands as a pending suggestion in the Review panel by default. Pass `track: "off"` to write directly or `track: "auto"` to honor the project's track-changes setting. `path` is optional — defaults to the project's root doc. |
-| `find_and_replace` | Surgical edit: replace one occurrence (or all, with `replace_all: true`) of `old_string` with `new_string` without re-emitting the rest of the doc. Cheaper in tokens than `edit_file` for targeted changes and avoids whitespace drift from re-emitting surrounding text. By default `old_string` must be unique; ambiguous matches return a list of line:col locations so you can extend the match. Same `track` defaults and OT path as `edit_file`, so it lands as a pending suggestion in the Review panel. |
+| `edit_file` | Replaces a doc's contents. Computes a minimal diff via `diff-match-patch`, submits it as an OT operation, and adds `meta.tc` to request a pending Review-panel suggestion by default. It then re-reads the doc ranges and reports `tracked: true` only when the suggestion is confirmed; an expected-but-unconfirmed suggestion is a tool error. Pass `track: "off"` to request a direct edit or `track: "auto"` to honor the project's setting. `path` is optional — defaults to the root doc. |
+| `find_and_replace` | Surgical edit: replace one occurrence (or all, with `replace_all: true`) without re-emitting the rest of the doc. Ambiguous matches return line:col locations. It shares `edit_file`'s OT, tracking defaults, and post-edit range verification. |
 | `list_tracked_changes` | Enumerates every pending tracked-change suggestion across the open project, with author name + email, doc path, op kind (insert/delete), position, op text, change_id. Filter by `author_email`, `author_id_endswith`, `path_contains`, `kind`, `text_contains`, `limit`. |
-| `accept_changes` | Accepts one or more tracked changes by `change_id` (from `list_tracked_changes`). Multi-doc groups are batched automatically. Irreversible. |
-| `reject_changes` | Rejects one or more tracked changes by `change_id`. Implemented as `applyOtUpdate` with the inverse op + `u:true` (same pathway Overleaf's web client uses). Irreversible. |
-| `compile` | Triggers an Overleaf compile and returns a unified summary: `status`, `built_cleanly` (true iff PDF + zero LaTeX errors), `error_count`, `warning_count`, `first_errors` (sample), `output_files`, timings. Already fetches and parses `output.log` inline — no extra `read_log` call needed for the happy path. Pass `root_doc`, `draft`, `stop_on_first_error` to control. |
+| `accept_changes` | Accepts one or more tracked changes by ID, filters (author/path/kind/text), or `all: true` (from `list_tracked_changes`). Multi-doc groups are batched automatically. Irreversible. |
+| `reject_changes` | Rejects one or more tracked changes by ID, filters (author/path/kind/text), or `all: true`. Implemented as `applyOtUpdate` with the inverse op + `u:true` (same pathway Overleaf's web client uses). Irreversible. |
+| `compile` | Triggers an Overleaf compile and returns a unified summary: `status`, `built_cleanly` (true iff PDF + successfully fetched log + zero LaTeX errors), `verification_complete`, `page_count`, `log_available`, `error_count`, `warning_count`, `first_errors` (sample), output files, and timings. Log-fetch failures fail closed instead of reporting a clean build. Pass `root_doc`, `draft`, `stop_on_first_error` to control. |
 | `read_log` | Returns the full `output.log` from the most recent compile, with `!`-prefixed error lines surfaced at the top. Use when `compile`'s inline summary isn't enough context. |
-| `list_comments` | Lists review-panel comment threads with doc path, quoted text, author, latest-message preview. Supports `include_resolved`, `path_contains`, `full`. |
+| `list_comments` | Lists review-panel comment threads with doc path, quoted text, author, latest-message preview. Supports `include_orphaned`, `include_resolved`, `path_contains`, `full`. |
 | `read_comment_thread` | Returns the full message history of one thread. |
 | `reply_comment` | Posts a new message to an existing thread. |
 | `resolve_comment` | Marks a thread resolved. |
 | `reopen_comment` | Reopens a resolved thread. |
+| `list_history`, `diff_file` | View recent changes and compare two versions of a file. |
+| `search_project` | Search across project documents with plain text or regex. |
+| `set_track_changes` | Toggle tracking for the current user. |
+| `label_pages` | Read label numbers and pages from the last compile. The CLI `label-pages` compiles first. |
+| `create_project`, `create_doc`, `create_folder` | Create projects and add documents or folders. |
+| `upload_file`, `rename_entity`, `move_entity`, `delete_entity` | Manage project files. Local upload paths must be under MCP roots or `OL_UPLOAD_DIRS`. |
 
 ## Typical workflow
 
@@ -59,54 +65,26 @@ Things to ask Claude once `overleaf-mcp` is connected:
 
 ## Quick start
 
-No local install needed — `npx` fetches and runs the latest version. Add this to your Claude Desktop / Claude Code MCP config:
-
-```json
-{
-  "mcpServers": {
-    "overleaf": {
-      "command": "npx",
-      "args": ["-y", "@netique/overleaf-mcp"]
-    }
-  }
-}
-```
-
-The first MCP tool call (or `npx @netique/overleaf-mcp login` run ahead of time) opens a Chrome window pointed at Overleaf — log in normally and the session cookie is captured and saved to a file under your config dir. No DevTools paste, no cookie in your MCP config. When the cookie expires (~5 days), the next tool call re-opens the window and refreshes it.
-
-For self-hosted Community Edition: set `OL_BASE_URL`:
-
-```json
-{
-  "mcpServers": {
-    "overleaf": {
-      "command": "npx",
-      "args": ["-y", "@netique/overleaf-mcp"],
-      "env": { "OL_BASE_URL": "https://overleaf.mylab.edu" }
-    }
-  }
-}
-```
-
-Useful one-shot commands:
+Install the CLI from this fork on each device.
 
 ```sh
-npx @netique/overleaf-mcp login              # opens Chrome, captures cookie
-npx @netique/overleaf-mcp status             # who am I logged in as
-npx @netique/overleaf-mcp logout --confirm   # clear the saved cookie
-```
-
-<details>
-<summary>From source (for development)</summary>
-
-```sh
-git clone https://github.com/netique/overleaf-mcp.git
+git clone https://github.com/Rostopher/overleaf-mcp.git
 cd overleaf-mcp
-npm install
+npm ci
 npm run build
+npm link
 ```
 
-Then point your MCP config at the built file:
+To use an existing Overleaf sign-in, open `chrome://inspect/#remote-debugging` in your everyday Chrome and enable **Allow remote debugging**. Run the project query twice in separate CLI processes.
+
+```sh
+overleaf projects --limit 1
+overleaf projects --limit 1
+```
+
+On a fresh installation, approve the first connection in Chrome and sign in to Overleaf if prompted. The second query uses the session saved on this device. To inspect the cache, run `overleaf status`. To remove it, run `overleaf logout --confirm`.
+
+For an MCP client, replace the example path with the absolute path to the built file. For self-hosted Community Edition, set `OL_BASE_URL` in the server's `env`.
 
 ```json
 {
@@ -118,23 +96,18 @@ Then point your MCP config at the built file:
   }
 }
 ```
-</details>
 
 ## Authentication
 
 The session cookie lives in a plaintext file at `<configDir>/overleaf-mcp/cookie.json` (mode 0600), where `<configDir>` is `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` (or `~/.config`) on Linux, `%APPDATA%` on Windows. The CSRF token is auto-discovered from the `/project` page on each session — no separate copy needed.
 
-### How the cookie gets there
+### Signing in with this fork
 
-`npx @netique/overleaf-mcp login` — or an MCP tool call that finds no stored cookie — spawns Chrome with a **dedicated browser profile** at `<configDir>/overleaf-mcp/chrome-profile/`, points it at `${OL_BASE_URL}/project`, and reads the session cookie via the Chrome DevTools Protocol once the dashboard loads. Why a dedicated profile:
+The locally installed `overleaf` CLI and MCP share a login cache. Normal commands try the saved session first. `overleaf status` checks it and `overleaf login` explicitly refreshes it.
 
-- We don't touch your real Chrome profile, so there's no macOS Keychain prompt for your everyday browser.
-- It's a real interactive Chrome window, so captcha, Google OAuth, ORCID, institutional SSO and 2FA all work out of the box.
-- The profile persists. Re-logins are usually a flash: window opens → /project loads → cookie captured → window closes.
+For `https://www.overleaf.com`, enable **Allow remote debugging** in `chrome://inspect/#remote-debugging` in your everyday Chrome. When the cache is missing or expires, approve the connection prompt. The CLI opens a temporary Overleaf tab in that browser. If Overleaf asks you to sign in, do so in the tab. The CLI closes its tab and verifies the session with Overleaf before replacing the cache. Subsequent commands use the cache even with Chrome closed. A denied or timed-out connection ends the attempt.
 
-When the cookie expires (Overleaf cookies last ~5 days), the next request hits a 302 to `/login`, overleaf-mcp evicts the stale entry, re-launches Chrome and captures a fresh one. If your browser session also expired, the Chrome window waits for you to log in (up to 5 minutes).
-
-Any Chromium-family browser works — Chrome, Brave, Edge, Arc, Chromium. If `findChrome` can't locate one automatically, set `OL_BROWSER` to a binary path.
+If Chrome is unavailable or remote debugging is disabled, this fork opens its dedicated profile. Self-hosted instances, `OL_BROWSER`, and `OL_INSECURE=1` also use the dedicated profile.
 
 > ⚠️ The session cookie grants full account access. The cookie file is mode 0600 but plaintext on disk. Treat it like a password. Remove it with `overleaf-mcp logout --confirm`.
 
@@ -150,7 +123,7 @@ Any Chromium-family browser works — Chrome, Brave, Edge, Arc, Chromium. If `fi
 
 ## Troubleshooting
 
-**`OverleafAuthError: Session cookie rejected (redirected to /login)`** — your stored cookie has expired. overleaf-mcp relaunches Chrome automatically on the next tool call to refresh; you should only see this surface as a user-facing error if Chrome itself failed to start.
+**`Session cookie rejected (redirected to /login)`** means Overleaf has requested a fresh login. A project command refreshes it automatically. You can also run `overleaf login`.
 
 **`No Chromium-family browser found`** — install Chrome (or Brave/Edge/Arc/Chromium), or set `OL_BROWSER` to a binary path.
 
@@ -159,6 +132,8 @@ Any Chromium-family browser works — Chrome, Brave, Edge, Arc, Chromium. If `fi
 **`Could not find ol-csrfToken meta tag`** — your Overleaf server doesn't expose the CSRF meta tag (rare; mostly very old Community Edition). Set `OL_CSRF` explicitly.
 
 **Edits land but don't show up as tracked suggestions** — confirm track-changes is on for *your user* on this project (Menu → Settings → Track Changes → "For me" or "For everyone"). `open_project` reports the detected state under `track_changes_on_for_me`. To force tracking regardless, pass `track: "on"` to `edit_file`.
+
+**An edit returned `tracking_status: "not_found"` or `"indeterminate"`** — the text operation may already have landed, but the server did not provide a matching Review-panel range that the MCP could confirm. Stop automated editing and inspect the document in Overleaf before retrying. `tracked: true` is reserved for confirmed ranges.
 
 **Compile succeeds but `read_log` returns 404** — Overleaf needs `?clsiserverid=...` to route to the right CLSI worker; we add this automatically from the previous compile response. If you see this, the previous compile may not have completed; re-run `compile` and then `read_log`.
 

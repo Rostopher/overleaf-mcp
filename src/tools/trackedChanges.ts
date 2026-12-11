@@ -5,12 +5,12 @@ import { asJson, olGet, olPostJson, expectOk } from "../api/http.js";
 import { docPathById, getActiveProject } from "../session/activeProject.js";
 import type { RangesResponse, DocRange } from "../api/commentTypes.js";
 import type { MemberEntity } from "../api/projectTypes.js";
-import { applyOtUpdate, getActiveSocket, joinDoc, type OtUpdate } from "../api/socket.js";
-import { getIdentity } from "../session/identity.js";
+import { applyOtUpdate, buildOtUpdate, joinDoc } from "../api/socket.js";
 import { generateIdSeed } from "../ot/trackedChanges.js";
 import { logger } from "../util/logger.js";
+import { projectIdArg, projectTool } from "./project.js";
 
-interface FlatChange {
+export interface FlatChange {
   change_id: string;
   doc_id: string;
   doc_path?: string;
@@ -23,7 +23,7 @@ interface FlatChange {
   timestamp?: string;
 }
 
-function memberMap(ap: NonNullable<ReturnType<typeof getActiveProject>>): Map<string, { name?: string; email?: string }> {
+export function memberMap(ap: NonNullable<ReturnType<typeof getActiveProject>>): Map<string, { name?: string; email?: string }> {
   const m = new Map<string, { name?: string; email?: string }>();
   const add = (u: MemberEntity | undefined) => {
     if (!u?._id) return;
@@ -35,12 +35,12 @@ function memberMap(ap: NonNullable<ReturnType<typeof getActiveProject>>): Map<st
   return m;
 }
 
-async function fetchAllRanges(projectId: string): Promise<RangesResponse> {
+export async function fetchAllRanges(projectId: string): Promise<RangesResponse> {
   const res = await olGet(`project/${projectId}/ranges`);
   return await asJson<RangesResponse>(res, "GET /ranges");
 }
 
-function flattenChanges(
+export function flattenChanges(
   ranges: RangesResponse,
   pathMap: Map<string, string>,
   members: Map<string, { name?: string; email?: string }>,
@@ -70,9 +70,39 @@ function flattenChanges(
   return out;
 }
 
+// ---------- shared filters ----------
+
+export interface ChangeFilter {
+  author_email?: string;
+  author_id_endswith?: string;
+  path_contains?: string;
+  kind?: "any" | "insert" | "delete";
+  text_contains?: string;
+}
+
+export function filterChanges(all: FlatChange[], f: ChangeFilter): FlatChange[] {
+  let out = all;
+  if (f.author_email) out = out.filter((c) => c.author_email === f.author_email);
+  if (f.author_id_endswith) out = out.filter((c) => (c.user_id ?? "").endsWith(f.author_id_endswith as string));
+  if (f.path_contains) {
+    const needle = f.path_contains.toLowerCase();
+    out = out.filter((c) => (c.doc_path ?? "").toLowerCase().includes(needle));
+  }
+  if (f.kind && f.kind !== "any") out = out.filter((c) => c.kind === f.kind);
+  if (f.text_contains) {
+    const needle = f.text_contains.toLowerCase();
+    out = out.filter((c) => c.text.toLowerCase().includes(needle));
+  }
+  return out;
+}
+
+const hasFilter = (f: ChangeFilter) =>
+  Boolean(f.author_email || f.author_id_endswith || f.path_contains || (f.kind && f.kind !== "any") || f.text_contains);
+
 // ---------- list_tracked_changes ----------
 
 const ListSchema = z.object({
+  project_id: projectIdArg,
   author_email: z.string().optional().describe("Filter to changes by this exact author email."),
   author_id_endswith: z.string().optional().describe("Filter to changes by user_id matching this suffix (handy when you don't know the email)."),
   path_contains: z.string().optional().describe("Filter to changes in docs whose project-relative path matches this substring."),
@@ -85,10 +115,37 @@ const ListSchema = z.object({
 // ---------- accept_changes ----------
 
 const AcceptSchema = z.object({
-  change_ids: z.array(z.string().min(8)).min(1).describe("Tracked-change ids to accept (from list_tracked_changes)."),
+  project_id: projectIdArg,
+  change_ids: z
+    .array(z.string().min(8))
+    .min(1)
+    .optional()
+    .describe("Tracked-change ids (from list_tracked_changes). Alternatively, select changes with the filters below."),
+  author_email: z.string().optional().describe("Select all changes by this exact author email."),
+  author_id_endswith: z.string().optional().describe("Select all changes by a user_id ending in this suffix."),
+  path_contains: z.string().optional().describe("Select all changes in docs whose path contains this substring."),
+  kind: z.enum(["any", "insert", "delete"]).default("any").describe("Restrict filter selection to inserts or deletes."),
+  text_contains: z.string().optional().describe("Select changes whose inserted/deleted text contains this (case-insensitive)."),
+  all: z.boolean().default(false).describe("Select every pending change in the project. Required to act without ids or filters."),
 });
 
-async function postAccept(projectId: string, docId: string, changeIds: string[]): Promise<void> {
+type SelectArgs = z.infer<typeof AcceptSchema>;
+
+// Turn ids or filters into the concrete set of changes to act on. Filters
+// combine with AND; ids and filters can't be mixed, so a typo in a filter can
+// never widen an explicit id list.
+export function selectChanges(all: FlatChange[], args: SelectArgs): { ok: true; changes: FlatChange[]; missing: string[] } | { ok: false; error: string } {
+  const filtered = hasFilter(args);
+  if (args.change_ids && (filtered || args.all)) return { ok: false, error: "Pass either change_ids or filters/all, not both." };
+  if (args.change_ids) {
+    const wanted = new Set(args.change_ids);
+    return { ok: true, changes: all.filter((c) => wanted.has(c.change_id)), missing: args.change_ids.filter((id) => !all.some((c) => c.change_id === id)) };
+  }
+  if (!filtered && !args.all) return { ok: false, error: "Nothing selected: pass change_ids, at least one filter, or all: true." };
+  return { ok: true, changes: filterChanges(all, args), missing: [] };
+}
+
+export async function postAccept(projectId: string, docId: string, changeIds: string[]): Promise<void> {
   const res = await olPostJson(`project/${projectId}/doc/${docId}/changes/accept`, { change_ids: changeIds });
   await expectOk(res, `POST project/${projectId}/doc/${docId}/changes/accept`);
 }
@@ -97,32 +154,35 @@ async function postAccept(projectId: string, docId: string, changeIds: string[])
 
 const RejectSchema = AcceptSchema;
 
-async function rejectViaOt(docId: string, changes: FlatChange[]): Promise<void> {
+export function buildRejectOps(changes: FlatChange[]): Array<{ p: number; i?: string; d?: string; u: true }> {
   // Build inverse ops. Reverse-sort by position so applying earlier ops doesn't
   // shift the positions of later ones (matches Overleaf's frontend reject-changes.ts comment).
   const ordered = [...changes].sort((a, b) => b.position - a.position);
-  const ops = ordered.map((c) =>
+  return ordered.map((c) =>
     c.kind === "insert"
-      ? { p: c.position, d: c.text, u: true }  // undo a tracked insert -> delete the text
-      : { p: c.position, i: c.text, u: true }  // undo a tracked delete -> re-mark as present
+      ? { p: c.position, d: c.text, u: true as const }  // undo a tracked insert -> delete the text
+      : { p: c.position, i: c.text, u: true as const }  // undo a tracked delete -> re-mark as present
   );
-  const identity = await getIdentity();
-  const sock = getActiveSocket();
+}
+
+export async function rejectViaOt(docId: string, changes: FlatChange[]): Promise<void> {
   // We don't keep a cache for arbitrary docs (only ones the agent has edited),
   // so fetch the current version straight from the server before sending the
   // inverse op.
   const fresh = await joinDoc(docId);
-  const update: OtUpdate = {
-    doc: docId,
-    op: ops,
-    v: fresh.version,
-    meta: {
-      source: sock?.publicId ?? "overleaf-mcp",
-      ts: Date.now(),
-      user_id: identity.userId,
-      tc: generateIdSeed(),
-    },
-  };
+  // The ranges listing can predate a collaborator's edit. Bind inverse ops
+  // to positions from the same document version we are about to submit.
+  const live = (fresh.ranges as DocRange["ranges"])?.changes ?? [];
+  const byId = new Map(live.map((c) => [c.id, c.op]));
+  const current = changes.map((c) => {
+    const op = byId.get(c.change_id);
+    if (!op || (c.kind === "insert" ? op.i : op.d) !== c.text) {
+      throw new Error(`Change ${c.change_id} moved out of the selection or was modified. List pending changes again.`);
+    }
+    return { ...c, position: op.p };
+  });
+  const ops = buildRejectOps(current);
+  const update = buildOtUpdate(docId, ops, fresh.version, generateIdSeed());
   await applyOtUpdate(docId, update);
 }
 
@@ -140,31 +200,12 @@ export function registerTrackedChanges(server: McpServer): void {
       inputSchema: ListSchema.shape,
       annotations: { readOnlyHint: true },
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("read", async (args, ap) => {
       try {
         const ranges = await fetchAllRanges(ap.projectId);
         const pathMap = docPathById(ap);
         const members = memberMap(ap);
-        let all = flattenChanges(ranges, pathMap, members);
-        if (args.author_email) {
-          const wanted = args.author_email;
-          all = all.filter((c) => c.author_email === wanted);
-        }
-        if (args.author_id_endswith) {
-          const suffix = args.author_id_endswith;
-          all = all.filter((c) => (c.user_id ?? "").endsWith(suffix));
-        }
-        if (args.path_contains) {
-          const needle = args.path_contains.toLowerCase();
-          all = all.filter((c) => (c.doc_path ?? "").toLowerCase().includes(needle));
-        }
-        if (args.kind !== "any") all = all.filter((c) => c.kind === args.kind);
-        if (args.text_contains) {
-          const needle = args.text_contains.toLowerCase();
-          all = all.filter((c) => c.text.toLowerCase().includes(needle));
-        }
+        const all = filterChanges(flattenChanges(ranges, pathMap, members), args);
         all.sort((a, b) => (b.timestamp ? Date.parse(b.timestamp) : 0) - (a.timestamp ? Date.parse(a.timestamp) : 0));
         const truncated = all.length > args.limit;
         const shown = all.slice(0, args.limit).map((c) => ({
@@ -182,44 +223,34 @@ export function registerTrackedChanges(server: McpServer): void {
         logger.error("list_tracked_changes failed", msg);
         return { content: [{ type: "text", text: `Failed: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 
   server.registerTool(
     "accept_changes",
     {
-      title: "Accept tracked changes by id",
+      title: "Accept tracked changes",
       description:
-        "Permanently accepts the specified tracked-change suggestions. The text stays in the doc; the pending-change metadata is cleared. Pass the `change_id` values from `list_tracked_changes`. Changes that span multiple docs are grouped automatically. Irreversible.",
+        "Permanently accepts tracked-change suggestions. The text stays in the doc; the pending-change metadata is cleared. Select changes either by `change_ids` from `list_tracked_changes`, or by filters (author, path, kind, text; combined with AND), or with `all: true`. Changes that span multiple docs are grouped automatically. Irreversible.",
       inputSchema: AcceptSchema.shape,
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("write", async (args, ap) => {
       try {
-        // Resolve which doc each change belongs to (via ranges).
         const ranges = await fetchAllRanges(ap.projectId);
-        const docByChange = new Map<string, string>();
-        for (const docRange of ranges) {
-          for (const c of docRange.ranges?.changes ?? []) docByChange.set(c.id, docRange.id);
+        const pathMap = docPathById(ap);
+        const sel = selectChanges(flattenChanges(ranges, pathMap, memberMap(ap)), args);
+        if (!sel.ok) return { content: [{ type: "text", text: sel.error }], isError: true };
+        const unknown = sel.missing;
+        if (sel.changes.length === 0) {
+          return {
+            content: [{ type: "text", text: args.change_ids ? `None of the provided change_ids exist as pending changes. Maybe already accepted/rejected. unknown: ${unknown.join(", ")}` : "No pending changes match the filters." }],
+            isError: true,
+          };
         }
         const grouped = new Map<string, string[]>();
-        const unknown: string[] = [];
-        for (const cid of args.change_ids) {
-          const did = docByChange.get(cid);
-          if (!did) unknown.push(cid);
-          else {
-            const arr = grouped.get(did) ?? [];
-            arr.push(cid);
-            grouped.set(did, arr);
-          }
-        }
-        if (unknown.length === args.change_ids.length) {
-          return { content: [{ type: "text", text: `None of the provided change_ids exist as pending changes. Maybe already accepted/rejected. unknown: ${unknown.join(", ")}` }], isError: true };
-        }
+        for (const c of sel.changes) grouped.set(c.doc_id, [...(grouped.get(c.doc_id) ?? []), c.change_id]);
         let accepted = 0;
         const docResults: Array<{ doc_id: string; doc_path?: string; count: number }> = [];
-        const pathMap = docPathById(ap);
         for (const [docId, ids] of grouped) {
           await postAccept(ap.projectId, docId, ids);
           accepted += ids.length;
@@ -235,31 +266,32 @@ export function registerTrackedChanges(server: McpServer): void {
         logger.error("accept_changes failed", msg);
         return { content: [{ type: "text", text: `Failed: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 
   server.registerTool(
     "reject_changes",
     {
-      title: "Reject tracked changes by id",
+      title: "Reject tracked changes",
       description:
-        "Rejects the specified tracked-change suggestions. For tracked inserts the inserted text is removed; for tracked deletes the strikethrough is cleared and the text stays. Implemented as an OT update with `u:true` flags on the inverse ops — same pathway Overleaf's web client uses. Pass the `change_id` values from `list_tracked_changes`. Irreversible.",
+        "Rejects the specified tracked-change suggestions. For tracked inserts the inserted text is removed; for tracked deletes the strikethrough is cleared and the text stays. Implemented as an OT update with `u:true` flags on the inverse ops — same pathway Overleaf's web client uses. Select changes by `change_ids` from `list_tracked_changes`, by filters (author, path, kind, text; combined with AND), or with `all: true`. Irreversible.",
       inputSchema: RejectSchema.shape,
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("write", async (args, ap) => {
       try {
         // Find the full change records (need position and text to invert).
         const ranges = await fetchAllRanges(ap.projectId);
         const pathMap = docPathById(ap);
         const members = memberMap(ap);
-        const flat = flattenChanges(ranges, pathMap, members);
-        const wanted = new Set(args.change_ids);
-        const matches = flat.filter((c) => wanted.has(c.change_id));
-        const missing = args.change_ids.filter((id) => !flat.some((c) => c.change_id === id));
+        const sel = selectChanges(flattenChanges(ranges, pathMap, members), args);
+        if (!sel.ok) return { content: [{ type: "text", text: sel.error }], isError: true };
+        const matches = sel.changes;
+        const missing = sel.missing;
         if (matches.length === 0) {
-          return { content: [{ type: "text", text: `No matching pending changes for the supplied ids. They may already be accepted/rejected. missing: ${missing.join(", ")}` }], isError: true };
+          return {
+            content: [{ type: "text", text: args.change_ids ? `No matching pending changes for the supplied ids. They may already be accepted/rejected. missing: ${missing.join(", ")}` : "No pending changes match the filters." }],
+            isError: true,
+          };
         }
         // Group by doc and reject per doc.
         const byDoc = new Map<string, FlatChange[]>();
@@ -285,6 +317,6 @@ export function registerTrackedChanges(server: McpServer): void {
         logger.error("reject_changes failed", msg);
         return { content: [{ type: "text", text: `Failed: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 }

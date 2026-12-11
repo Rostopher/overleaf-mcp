@@ -1,7 +1,5 @@
-// Spawn a Chrome window pointed at Overleaf, wait for the user to land on
-// the dashboard (any path under /project), then read the session cookie
-// straight out of the browser via CDP. Cookie expiry handling is just a
-// re-run of the same flow.
+// Interactive sign-in with Chrome. The shared-profile flow only visits the
+// Overleaf dashboard. Self-hosted instances use the dedicated profile.
 
 import { promises as fs } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -23,6 +21,14 @@ interface Cookie {
   domain?: string;
 }
 
+export class MainChromeUnavailableError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = "MainChromeUnavailableError";
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
 function configRoot(): string {
   if (process.platform === "darwin") return path.join(os.homedir(), "Library", "Application Support");
   if (process.platform === "win32") return process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
@@ -31,6 +37,143 @@ function configRoot(): string {
 
 export function profileDir(): string {
   return path.join(configRoot(), "overleaf-mcp", "chrome-profile");
+}
+
+interface DevToolsEndpoint {
+  port: number;
+  path: string;
+}
+
+function mainChromeDiscoveryCandidates(): string[] {
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+    return [path.join(localAppData, "Google", "Chrome", "User Data", "DevToolsActivePort")];
+  }
+  if (process.platform === "darwin") {
+    return [path.join(os.homedir(), "Library", "Application Support", "Google", "Chrome", "DevToolsActivePort")];
+  }
+  const config = process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), ".config");
+  return [
+    path.join(config, "google-chrome", "DevToolsActivePort"),
+    path.join(config, "chromium", "DevToolsActivePort"),
+  ];
+}
+
+async function readMainChromeEndpoint(): Promise<DevToolsEndpoint> {
+  let lastError: unknown;
+  for (const file of mainChromeDiscoveryCandidates()) {
+    try {
+      const lines = (await fs.readFile(file, "utf8")).trim().split(/\r?\n/);
+      const port = Number(lines[0]);
+      const browserPath = lines[1];
+      if (Number.isInteger(port) && port > 0 && port <= 65535 && /^\/devtools\/browser\/[\w-]+$/.test(browserPath ?? "")) {
+        return { port, path: browserPath };
+      }
+      lastError = new Error(`invalid DevToolsActivePort contents in ${file}`);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw new MainChromeUnavailableError(
+    "主 Chrome 没有开放远程调试端口。请在 chrome://inspect/#remote-debugging 中打开 Allow remote debugging。",
+    lastError,
+  );
+}
+
+async function connectMainChrome(): Promise<CdpClient> {
+  const endpoint = await readMainChromeEndpoint();
+  logger.info("Allow the connection in Chrome to refresh your Overleaf sign-in.");
+  try {
+    // Chrome may pause the first CDP connection until the user approves the
+    // request in the browser UI. Give that approval the same five-minute
+    // window as the interactive Overleaf login.
+    return await CdpClient.connect(`ws://127.0.0.1:${endpoint.port}${endpoint.path}`, 5 * 60_000);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ECONNREFUSED") {
+      throw new MainChromeUnavailableError("Chrome is no longer listening for connections.", err);
+    }
+    throw new Error("Chrome did not grant the connection. Run the command again when ready to approve in Chrome.", { cause: err });
+  }
+}
+
+async function captureMainChromeTarget(
+  cdp: CdpClient,
+  targetId: string,
+  baseUrl: string,
+  timeoutMs: number,
+): Promise<string> {
+  const attached = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+    targetId,
+    flatten: true,
+  });
+  const sessionId = attached.sessionId;
+  const deadline = Date.now() + timeoutMs;
+  let prompted = false;
+  while (Date.now() < deadline) {
+    const state = await cdp.send<{ result?: { value?: string } }>(
+      "Runtime.evaluate",
+      {
+        expression: `(() => {
+          const path = location.pathname;
+          if (location.origin !== ${JSON.stringify(new URL(baseUrl).origin)}) return location.protocol.startsWith('http') ? 'login' : 'loading';
+          const identity = document.querySelector('meta[name="ol-user_id"]')?.getAttribute('content')?.trim();
+          if ((path === '/project' || path === '/project/') && identity) return 'authenticated';
+          if (/login|sso|auth/i.test(path)) return 'login';
+          return 'loading';
+        })()`,
+        returnByValue: true,
+      },
+      sessionId,
+    ).catch((err: unknown) => {
+      // The tab can replace its JS context while following an SSO redirect.
+      if (err instanceof Error && /context was destroyed|cannot find context/i.test(err.message)) return undefined;
+      throw err;
+    });
+    const pageState = state?.result?.value;
+    if (pageState === "login" && !prompted) {
+      logger.info("主 Chrome 中没有有效的 Overleaf 登录态，请在新打开的 Overleaf 标签页完成登录");
+      prompted = true;
+    }
+    if (pageState === "authenticated") {
+      const cookieRes = await cdp.send<{ cookies: Cookie[] }>(
+        "Network.getCookies",
+        { urls: [baseUrl] },
+        sessionId,
+      );
+      const session = cookieRes.cookies?.find((cookie) => cookie.name === "overleaf_session2");
+      if (session?.value) return `${session.name}=${session.value}`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`主 Chrome 中的 Overleaf 登录未在 ${Math.round(timeoutMs / 1000)} 秒内完成`);
+}
+
+/**
+ * Reuse the user's already-running Chrome profile for Overleaf authentication.
+ * A temporary tab is opened in that profile and closed after the session
+ * cookie is captured. The Chrome Cookies database is never read directly.
+ */
+export async function captureCookieFromMainChrome(
+  opts: CaptureOpts = {},
+): Promise<string> {
+  const baseUrl = "https://www.overleaf.com";
+  const timeoutMs = opts.timeoutMs ?? 5 * 60_000;
+  const cdp = await connectMainChrome();
+  let targetId: string | undefined;
+  try {
+    const created = await cdp.send<{ targetId?: string }>("Target.createTarget", {
+      url: `${baseUrl}/project`,
+      newWindow: false,
+      background: false,
+    });
+    targetId = created.targetId;
+    if (!targetId) throw new Error("主 Chrome 没有返回新建标签页的 targetId");
+    logger.info("using the main Chrome profile for Overleaf authentication");
+    return await captureMainChromeTarget(cdp, targetId, baseUrl, timeoutMs);
+  } finally {
+    if (targetId) await cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
+    cdp.close();
+  }
 }
 
 async function readDevToolsPort(profile: string, deadline: number): Promise<{ port: number; path: string }> {

@@ -2,11 +2,13 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { asJson, olGet, olPostJson, expectOk } from "../api/http.js";
-import { getActiveProject, setLastCompile } from "../session/activeProject.js";
+import { setLastCompile } from "../session/activeProject.js";
 import type { CompileResponse, OutputFile } from "../api/compileTypes.js";
 import { logger } from "../util/logger.js";
+import { projectIdArg, projectTool } from "./project.js";
 
 const Schema = z.object({
+  project_id: projectIdArg,
   root_doc: z
     .string()
     .optional()
@@ -35,6 +37,17 @@ export function summarizeErrors(
   return { errors: errors.slice(0, maxErrorLines), error_count: errors.length, warnings };
 }
 
+export function computeCompileVerification(opts: {
+  pdfAvailable: boolean;
+  logAvailable: boolean;
+  errorCount: number;
+}): { built_cleanly: boolean; verification_complete: boolean } {
+  return {
+    built_cleanly: opts.pdfAvailable && opts.logAvailable && opts.errorCount === 0,
+    verification_complete: opts.logAvailable,
+  };
+}
+
 // Build the GET-able URL for an output file from a compile response, including
 // the clsiserverid + compileGroup query params CLSI requires.
 function buildOutputUrl(file: OutputFile, last: CompileResponse): string {
@@ -47,13 +60,121 @@ function buildOutputUrl(file: OutputFile, last: CompileResponse): string {
   return qs ? `${base}${sep}${qs}` : base;
 }
 
-async function fetchOutputLog(last: CompileResponse): Promise<string | undefined> {
-  const logFile = last.outputFiles?.find((f) => f.path === "output.log");
-  if (!logFile) return undefined;
-  const path = buildOutputUrl(logFile, last);
+async function fetchOutputFile(last: CompileResponse, name: string): Promise<string | undefined> {
+  const file = last.outputFiles?.find((f) => f.path === name);
+  if (!file) return undefined;
+  const path = buildOutputUrl(file, last);
   const res = await olGet(path);
   await expectOk(res, `GET ${path}`);
   return await res.text();
+}
+
+export const fetchOutputLog = (last: CompileResponse) => fetchOutputFile(last, "output.log");
+
+// "Output written on output.pdf (12 pages, 345678 bytes)." (the line may wrap at 79 chars)
+export function pageCountFromLog(log: string): number | undefined {
+  const m = log.replace(/\n/g, "").match(/Output written on [^(]*\((\d+) pages?/);
+  return m ? Number(m[1]) : undefined;
+}
+
+// Read one `{...}` group starting at s[i] === "{", honouring nested braces.
+function braceGroup(s: string, i: number): { content: string; end: number } | undefined {
+  if (s[i] !== "{") return undefined;
+  let depth = 0;
+  for (let j = i; j < s.length; j++) {
+    if (s[j] === "{") depth++;
+    else if (s[j] === "}" && --depth === 0) return { content: s.slice(i + 1, j), end: j + 1 };
+  }
+  return undefined;
+}
+
+export interface AuxLabel { label: string; number: string; page: string; title?: string }
+
+/** Parse `\newlabel{key}{{number}{page}{title}{anchor}{}}` entries (plain LaTeX has only number and page). */
+export function parseAuxLabels(aux: string): AuxLabel[] {
+  const out: AuxLabel[] = [];
+  const re = /\\newlabel\{/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(aux)) !== null) {
+    const key = braceGroup(aux, m.index + m[0].length - 1);
+    if (!key) continue;
+    const body = braceGroup(aux, key.end);
+    if (!body) continue;
+    const fields: string[] = [];
+    let k = 0;
+    while (k < body.content.length && fields.length < 3) {
+      const g = braceGroup(body.content, k);
+      if (!g) break;
+      fields.push(g.content);
+      k = g.end;
+    }
+    if (fields.length >= 2) out.push({ label: key.content, number: fields[0], page: fields[1], title: fields[2] || undefined });
+  }
+  return out;
+}
+
+export async function runCompile(
+  projectId: string,
+  opts: { root_doc?: string; draft?: boolean; stop_on_first_error?: boolean },
+): Promise<{ result: CompileResponse; summary: Record<string, unknown> }> {
+  const body = {
+    check: "silent",
+    draft: opts.draft ?? false,
+    incrementalCompilesEnabled: true,
+    ...(opts.root_doc && { rootResourcePath: opts.root_doc }),
+    stopOnFirstError: opts.stop_on_first_error ?? false,
+  };
+  const res = await olPostJson(`project/${projectId}/compile?auto_compile=true`, body);
+  const result = await asJson<CompileResponse>(res, `POST project/${projectId}/compile`);
+  const pdf = result.outputFiles?.find((f) => f.path === "output.pdf");
+  const logFile = result.outputFiles?.find((f) => f.path === "output.log");
+  let errorCount = 0;
+  let warningCount = 0;
+  let errorLines: string[] = [];
+  let logBytes = 0;
+  let pageCount: number | undefined;
+  let logAvailable = false;
+  let logError: string | undefined;
+  if (logFile) {
+    try {
+      const log = await fetchOutputLog(result);
+      if (log !== undefined && log.length > 0) {
+        logAvailable = true;
+        logBytes = log.length;
+        pageCount = pageCountFromLog(log);
+        const summarized = summarizeErrors(log);
+        errorLines = summarized.errors;
+        errorCount = summarized.error_count;
+        warningCount = summarized.warnings;
+      } else {
+        logError = "output.log was empty";
+      }
+    } catch (logErr) {
+      logError = logErr instanceof Error ? logErr.message : String(logErr);
+      logger.warn("compile: log fetch failed; build cleanliness is unverified", logError);
+    }
+  }
+  const verification = computeCompileVerification({
+    pdfAvailable: Boolean(pdf),
+    logAvailable,
+    errorCount,
+  });
+  const summary: Record<string, unknown> = {
+    status: result.status ?? "unknown",
+    ...verification,
+    pdf_available: Boolean(pdf),
+    page_count: pageCount,
+    log_available: logAvailable,
+    log_error: logError,
+    error_count: errorCount,
+    warning_count: warningCount,
+    first_errors: errorLines.slice(0, 5),
+    log_bytes: logBytes,
+    compile_time_ms: result.timings?.compile,
+    total_time_ms: result.timings?.compileE2E,
+    output_files: (result.outputFiles ?? []).map((f) => f.path),
+  };
+  return { result, summary };
 }
 
 export function registerCompile(server: McpServer): void {
@@ -65,60 +186,26 @@ export function registerCompile(server: McpServer): void {
         "Triggers a LaTeX compile on Overleaf's CLSI, then fetches `output.log` and returns a unified summary: " +
         "status, whether a PDF was produced, error_count (parsed `! `-prefixed log lines), warning_count, first error lines, output file list, timings. " +
         "Note: Overleaf returns status:\"success\" even when LaTeX has errors (PDF is still generated under nonstopmode). " +
-        "The truthful 'did it build cleanly?' check is `error_count === 0`. " +
+        "The truthful 'did it build cleanly?' check is `built_cleanly`, which requires a PDF, a successfully fetched log, and `error_count === 0`. " +
         "Use `read_log` for the full log when more context is needed.",
       inputSchema: Schema.shape,
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) {
-        return { content: [{ type: "text", text: "No project is open. Call open_project first." }], isError: true };
-      }
+    projectTool("read", async (args, ap) => {
       try {
-        const body = {
-          check: "silent",
+        const { result, summary } = await runCompile(ap.projectId, {
+          root_doc: args.root_doc ?? ap.rootDocPath,
           draft: args.draft,
-          incrementalCompilesEnabled: true,
-          rootResourcePath: args.root_doc ?? null,
-          stopOnFirstError: args.stop_on_first_error,
-        };
-        const res = await olPostJson(`project/${ap.projectId}/compile?auto_compile=true`, body);
-        const result = await asJson<CompileResponse>(res, `POST project/${ap.projectId}/compile`);
+          stop_on_first_error: args.stop_on_first_error,
+        });
         setLastCompile(result);
         const pdf = result.outputFiles?.find((f) => f.path === "output.pdf");
-        const logFile = result.outputFiles?.find((f) => f.path === "output.log");
-        let errorCount = 0;
-        let warningCount = 0;
-        let errorLines: string[] = [];
-        let logBytes = 0;
-        if (logFile) {
-          try {
-            const log = await fetchOutputLog(result);
-            if (log) {
-              logBytes = log.length;
-              const summarized = summarizeErrors(log);
-              errorLines = summarized.errors;
-              errorCount = summarized.error_count;
-              warningCount = summarized.warnings;
-            }
-          } catch (logErr) {
-            logger.warn("compile: log fetch failed; not fatal", logErr instanceof Error ? logErr.message : logErr);
-          }
-        }
-        const summary = {
-          status: result.status ?? "unknown",
-          built_cleanly: errorCount === 0 && Boolean(pdf),
-          pdf_available: Boolean(pdf),
-          error_count: errorCount,
-          warning_count: warningCount,
-          first_errors: errorLines.slice(0, 5),
-          log_bytes: logBytes,
-          compile_time_ms: result.timings?.compile,
-          total_time_ms: result.timings?.compileE2E,
-          output_files: (result.outputFiles ?? []).map((f) => f.path),
-        };
+        const errorCount = summary.error_count as number;
+        const warningCount = summary.warning_count as number;
+        const errorLines = summary.first_errors as string[];
         const headline = summary.built_cleanly
-          ? `Built cleanly. PDF produced, 0 LaTeX errors.`
+          ? `Built cleanly. PDF produced${summary.page_count ? ` (${summary.page_count} pages)` : ""}, 0 LaTeX errors.`
+          : !summary.verification_complete && pdf
+            ? `PDF produced, but output.log could not be verified; build cleanliness is unknown.`
           : errorCount > 0
             ? `LaTeX errors detected (${errorCount}). ${pdf ? "Partial PDF produced." : "No PDF."} First error: ${errorLines[0] ?? "(see read_log)"}`
             : !pdf
@@ -142,7 +229,7 @@ export function registerCompile(server: McpServer): void {
         logger.error("compile failed", msg);
         return { content: [{ type: "text", text: `Compile failed: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 }
 
@@ -156,12 +243,10 @@ export function registerReadLog(server: McpServer): void {
         "`compile` already includes the error count + first few errors in its response — use this only when you need more context (full log, line numbers, package warnings, etc.). " +
         "The `content` array shows a summary of `!`-prefixed error lines at the top, then the log truncated to the last 8000 chars for display. " +
         "`structuredContent.log` contains the FULL untruncated log so programmatic callers can grep / parse it.",
-      inputSchema: {},
+      inputSchema: { project_id: projectIdArg },
       annotations: { readOnlyHint: true },
     },
-    async () => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("read", async (_args, ap) => {
       const last = ap.lastCompile;
       if (!last) {
         return { content: [{ type: "text", text: "No compile has been run for the open project yet. Call `compile` first." }], isError: true };
@@ -201,6 +286,43 @@ export function registerReadLog(server: McpServer): void {
         logger.error("read_log failed", msg);
         return { content: [{ type: "text", text: `Failed to fetch output.log: ${msg}` }], isError: true };
       }
+    }),
+  );
+}
+
+export function registerLabelPages(server: McpServer): void {
+  server.registerTool(
+    "label_pages",
+    {
+      title: "Find which PDF page each \\label lands on",
+      description:
+        "Reads the `.aux` file of the most recent `compile` and returns, for every \\label, its number (e.g. section or table number) and the PDF page it lands on, plus the total page count. " +
+        "Useful for page-limit checks ('does the Conclusion end on page 8?') and for checking that figures sit near their first reference. Call `compile` first.",
+      inputSchema: {
+        project_id: projectIdArg,
+        label_prefix: z.string().optional().describe("Only labels starting with this, e.g. 'sec:' or 'tab:'."),
+      },
+      annotations: { readOnlyHint: true },
     },
+    projectTool("read", async (args: { project_id?: string; label_prefix?: string }, ap) => {
+      const last = ap.lastCompile;
+      if (!last) return { content: [{ type: "text", text: "No compile in this session yet. Call `compile` first." }], isError: true };
+      try {
+        const aux = await fetchOutputFile(last, "output.aux");
+        if (aux === undefined) return { content: [{ type: "text", text: "The last compile produced no output.aux." }], isError: true };
+        const log = await fetchOutputLog(last).catch(() => undefined);
+        const pageCount = log ? pageCountFromLog(log) : undefined;
+        let labels = parseAuxLabels(aux);
+        if (args.label_prefix) labels = labels.filter((l) => l.label.startsWith(args.label_prefix as string));
+        const lines = labels.map((l) => `p.${l.page}  ${l.label}  (${l.number}${l.title ? `: ${l.title}` : ""})`);
+        return {
+          content: [{ type: "text", text: `${labels.length} label(s)${pageCount ? `, PDF has ${pageCount} pages` : ""}:\n${lines.join("\n")}` }],
+          structuredContent: { count: labels.length, page_count: pageCount, labels },
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { content: [{ type: "text", text: `Failed to read labels: ${msg}` }], isError: true };
+      }
+    }),
   );
 }

@@ -1,10 +1,11 @@
 {
-  "name": "@netique/overleaf-mcp",
-  "version": "0.3.5",
-  "description": "MCP server for Overleaf with tracked-changes support, via the Socket.IO web API (not the Git bridge).",
+  "name": "overleaf-cli",
+  "version": "0.4.0-fork.1",
+  "description": "CLI + MCP for Overleaf: read docs, list/reply/resolve review comments, inspect tracked changes, compile — via the Socket.IO web API (not the Git bridge).",
   "type": "module",
   "bin": {
-    "overleaf-mcp": "./dist/index.js"
+    "overleaf-mcp": "./dist/index.js",
+    "overleaf": "./dist/index.js"
   },
   "files": [
     "dist",
@@ -13,17 +14,17 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/netique/overleaf-mcp.git"
+    "url": "git+https://github.com/Rostopher/overleaf-mcp.git"
   },
-  "homepage": "https://github.com/netique/overleaf-mcp#readme",
+  "homepage": "https://github.com/Rostopher/overleaf-mcp#readme",
   "bugs": {
-    "url": "https://github.com/netique/overleaf-mcp/issues"
+    "url": "https://github.com/Rostopher/overleaf-mcp/issues"
   },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/index.js",
+    "build": "tsc -p tsconfig.json && node scripts/ensure-bin-mode.mjs",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -46,7 +47,7 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "diff-match-patch": "^1.0.5",
     "uuid": "^11.0.0",
-    "ws": "^8.20.1",
+    "ws": "^8.21.1",
     "zod": "^4.4.3"
   },
   "devDependencies": {

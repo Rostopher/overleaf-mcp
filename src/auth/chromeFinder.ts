@@ -32,9 +32,14 @@ async function whichOne(names: string[]): Promise<string | undefined> {
   return undefined;
 }
 
-function macCandidates(): string[] {
-  return [
+function macCandidates(onlyGoogle: boolean): string[] {
+  const chrome = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    path.join(os.homedir(), "Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome"),
+  ];
+  if (onlyGoogle) return chrome;
+  return [
+    ...chrome,
     "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -43,14 +48,18 @@ function macCandidates(): string[] {
   ];
 }
 
-function windowsCandidates(): string[] {
+function windowsCandidates(onlyGoogle: boolean): string[] {
   const programFiles = process.env["ProgramFiles"] ?? "C:\\Program Files";
   const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
   const localAppData = process.env["LOCALAPPDATA"] ?? path.join(os.homedir(), "AppData", "Local");
-  return [
+  const chrome = [
     path.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
     path.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
     path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+  ];
+  if (onlyGoogle) return chrome;
+  return [
+    ...chrome,
     path.join(programFiles, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
     path.join(programFilesX86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
     path.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -58,21 +67,21 @@ function windowsCandidates(): string[] {
   ];
 }
 
-export async function findChrome(override?: string): Promise<string> {
+export async function findChrome(override?: string, googleChromeOnly = false): Promise<string> {
   if (override) {
     if (await exists(override)) return override;
     throw new Error(`OL_BROWSER points to a missing or non-executable path: ${override}`);
   }
   if (process.platform === "darwin") {
-    for (const p of macCandidates()) {
+    for (const p of macCandidates(googleChromeOnly)) {
       if (await exists(p)) return p;
     }
   } else if (process.platform === "win32") {
-    for (const p of windowsCandidates()) {
+    for (const p of windowsCandidates(googleChromeOnly)) {
       if (await exists(p)) return p;
     }
   } else {
-    const hit = await whichOne([
+    const hit = await whichOne(googleChromeOnly ? ["google-chrome", "google-chrome-stable"] : [
       "google-chrome",
       "google-chrome-stable",
       "chromium",
@@ -83,6 +92,7 @@ export async function findChrome(override?: string): Promise<string> {
     ]);
     if (hit) return hit;
   }
+  if (googleChromeOnly) throw new Error("Google Chrome was not found. Install the stable Google Chrome application on this device.");
   throw new Error(
     "No Chromium-family browser found (Chrome / Brave / Edge / Arc / Chromium). " +
       "Install one, or set OL_BROWSER to an explicit binary path.",

@@ -55,7 +55,12 @@ export async function validateCookie(cookie: string, config: Config = loadConfig
   return { baseUrl: config.baseUrl, cookie, csrf, userId, userEmail };
 }
 
-export async function getIdentity(refresh = false): Promise<Identity> {
+// `capture` obtains a fresh session cookie. The cookie is saved only after
+// Overleaf accepts it.
+export async function getIdentity(
+  refresh = false,
+  capture: (config: Config) => Promise<string> = browserLogin,
+): Promise<Identity> {
   if (cached && !refresh) return cached;
   if (pending) return pending;
   const config = loadConfig();
@@ -73,7 +78,7 @@ export async function getIdentity(refresh = false): Promise<Identity> {
         }
       }
     }
-    const cookie = await browserLogin(config);
+    const cookie = await capture(config);
     let identity: Identity;
     try {
       identity = await validateCookie(cookie, config);

@@ -390,8 +390,8 @@ export function getActiveSocket(): OverleafSocket | null {
 }
 
 // Snapshot the active project, run an emit, and if it fails because the
-// socket got torn down (auth-shaped error or "socket closed"), evict the
-// cookie if needed, re-establish the socket on the same project, and retry
+// socket got torn down (auth-shaped error or "socket closed"), revalidate
+// the session if needed, reconnect to the same project, and retry
 // the emit exactly once. Callers should pass a prep step (e.g. re-join the
 // doc) if the operation requires per-doc state that the new socket lacks.
 async function withReconnectingSocket<T>(
@@ -417,11 +417,8 @@ async function withReconnectingSocket<T>(
     const { clearDocCache } = await import("../session/docCache.js");
     clearDocCache();
     if (isAuth) {
-      const { evictAndRediscover } = await import("../auth/discover.js");
-      const { loadConfig } = await import("../config.js");
       const { clearIdentity } = await import("../session/identity.js");
       clearIdentity();
-      await evictAndRediscover(loadConfig().baseUrl);
     }
     const rejoined = await ensureSocketForProject(projectId);
     rejoinHook?.(projectId, rejoined.joinedProject);

@@ -494,7 +494,7 @@ const USAGE = `overleaf — CLI for Overleaf projects
 usage: overleaf <command> [options]
 
 auth:
-  login                     open Chrome to capture the session cookie
+  login                     refresh the shared Overleaf sign-in through Chrome
   logout --confirm          clear the stored cookie
   status                    show who you're logged in as
 

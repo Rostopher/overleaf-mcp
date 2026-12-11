@@ -46,16 +46,10 @@ const INSTRUCTIONS = [
   "move_entity, delete_entity. History: list_history, then diff_file between two",
   "versions. After compile, label_pages gives the PDF page of every \\label.",
   "",
-  "Auth UX (important for the user-facing message):",
-  "If no session cookie is stored yet, or the previous one has expired (Overleaf",
-  "cookies last ~5 days), the next tool call will spawn an isolated Chrome window",
-  "pointed at Overleaf so the user can log in. The window uses a dedicated profile",
-  "that does NOT share the user's main browser data, saved passwords, or any",
-  "password-manager extension — they must type their Overleaf credentials (or",
-  "click their SSO provider) manually. The window then closes automatically.",
-  "Before triggering an Overleaf tool call when you don't already know the user",
-  "is authenticated, briefly warn them: \"a Chrome window may pop up asking you",
-  "to log in — type your credentials there, it's a clean isolated profile.\"",
+  "The CLI and MCP share a cached Overleaf session. When sign-in is needed on www.overleaf.com,",
+  "Chrome can ask the user to approve a connection, then open an Overleaf tab in their existing profile.",
+  "If that tab shows the login page, the user can sign in there. A dedicated browser profile is used",
+  "when main Chrome is unavailable, for self-hosted sites, or with explicit browser settings.",
 ].join("\n");
 
 export function createServer(): McpServer {

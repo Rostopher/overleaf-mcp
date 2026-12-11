@@ -65,54 +65,26 @@ Things to ask Claude once `overleaf-mcp` is connected:
 
 ## Quick start
 
-No local install needed — `npx` fetches and runs the latest version. Add this to your Claude Desktop / Claude Code MCP config:
-
-```json
-{
-  "mcpServers": {
-    "overleaf": {
-      "command": "npx",
-      "args": ["-y", "@netique/overleaf-mcp"]
-    }
-  }
-}
-```
-
-The first MCP tool call (or `npx @netique/overleaf-mcp login` run ahead of time) opens a Chrome window pointed at Overleaf — log in normally and the session cookie is captured and saved to a file under your config dir. No DevTools paste, no cookie in your MCP config. When the cookie expires (~5 days), the next tool call re-opens the window and refreshes it.
-
-For self-hosted Community Edition: set `OL_BASE_URL`:
-
-```json
-{
-  "mcpServers": {
-    "overleaf": {
-      "command": "npx",
-      "args": ["-y", "@netique/overleaf-mcp"],
-      "env": { "OL_BASE_URL": "https://overleaf.mylab.edu" }
-    }
-  }
-}
-```
-
-Useful one-shot commands:
+Install the CLI from this fork on each device.
 
 ```sh
-npx @netique/overleaf-mcp login              # opens Chrome, captures cookie
-npx @netique/overleaf-mcp status             # who am I logged in as
-npx @netique/overleaf-mcp logout --confirm   # clear the saved cookie
-```
-
-<details>
-<summary>From source (for development)</summary>
-
-```sh
-git clone https://github.com/netique/overleaf-mcp.git
+git clone https://github.com/Rostopher/overleaf-mcp.git
 cd overleaf-mcp
-npm install
+npm ci
 npm run build
+npm link
 ```
 
-Then point your MCP config at the built file:
+To use an existing Overleaf sign-in, open `chrome://inspect/#remote-debugging` in your everyday Chrome and enable **Allow remote debugging**. Run the project query twice in separate CLI processes.
+
+```sh
+overleaf projects --limit 1
+overleaf projects --limit 1
+```
+
+On a fresh installation, approve the first connection in Chrome and sign in to Overleaf if prompted. The second query uses the session saved on this device. To inspect the cache, run `overleaf status`. To remove it, run `overleaf logout --confirm`.
+
+For an MCP client, replace the example path with the absolute path to the built file. For self-hosted Community Edition, set `OL_BASE_URL` in the server's `env`.
 
 ```json
 {
@@ -124,23 +96,18 @@ Then point your MCP config at the built file:
   }
 }
 ```
-</details>
 
 ## Authentication
 
 The session cookie lives in a plaintext file at `<configDir>/overleaf-mcp/cookie.json` (mode 0600), where `<configDir>` is `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` (or `~/.config`) on Linux, `%APPDATA%` on Windows. The CSRF token is auto-discovered from the `/project` page on each session — no separate copy needed.
 
-### How the cookie gets there
+### Signing in with this fork
 
-`npx @netique/overleaf-mcp login` — or an MCP tool call that finds no stored cookie — spawns Chrome with a **dedicated browser profile** at `<configDir>/overleaf-mcp/chrome-profile/`, points it at `${OL_BASE_URL}/project`, and reads the session cookie via the Chrome DevTools Protocol once the dashboard loads. Why a dedicated profile:
+The locally installed `overleaf` CLI and MCP share a login cache. Normal commands try the saved session first. `overleaf status` checks it and `overleaf login` explicitly refreshes it.
 
-- We don't touch your real Chrome profile, so there's no macOS Keychain prompt for your everyday browser.
-- It's a real interactive Chrome window, so captcha, Google OAuth, ORCID, institutional SSO and 2FA all work out of the box.
-- The profile persists. Re-logins are usually a flash: window opens → /project loads → cookie captured → window closes.
+For `https://www.overleaf.com`, enable **Allow remote debugging** in `chrome://inspect/#remote-debugging` in your everyday Chrome. When the cache is missing or expires, approve the connection prompt. The CLI opens a temporary Overleaf tab in that browser. If Overleaf asks you to sign in, do so in the tab. The CLI closes its tab and verifies the session with Overleaf before replacing the cache. Subsequent commands use the cache even with Chrome closed. A denied or timed-out connection ends the attempt.
 
-When the cookie expires (Overleaf cookies last ~5 days), the next request hits a 302 to `/login`, overleaf-mcp evicts the stale entry, re-launches Chrome and captures a fresh one. If your browser session also expired, the Chrome window waits for you to log in (up to 5 minutes).
-
-Any Chromium-family browser works — Chrome, Brave, Edge, Arc, Chromium. If `findChrome` can't locate one automatically, set `OL_BROWSER` to a binary path.
+If Chrome is unavailable or remote debugging is disabled, this fork opens its dedicated profile. Self-hosted instances, `OL_BROWSER`, and `OL_INSECURE=1` also use the dedicated profile.
 
 > ⚠️ The session cookie grants full account access. The cookie file is mode 0600 but plaintext on disk. Treat it like a password. Remove it with `overleaf-mcp logout --confirm`.
 
@@ -156,7 +123,7 @@ Any Chromium-family browser works — Chrome, Brave, Edge, Arc, Chromium. If `fi
 
 ## Troubleshooting
 
-**`OverleafAuthError: Session cookie rejected (redirected to /login)`** — your stored cookie has expired. overleaf-mcp relaunches Chrome automatically on the next tool call to refresh; you should only see this surface as a user-facing error if Chrome itself failed to start.
+**`Session cookie rejected (redirected to /login)`** means Overleaf has requested a fresh login. A project command refreshes it automatically. You can also run `overleaf login`.
 
 **`No Chromium-family browser found`** — install Chrome (or Brave/Edge/Arc/Chromium), or set `OL_BROWSER` to a binary path.
 

@@ -3,6 +3,7 @@
 // read cookies, close the tab. No retries, no domain abstractions —
 // callers compose commands themselves.
 
+import { once } from "node:events";
 import WebSocket from "ws";
 
 import { logger } from "../util/logger.js";
@@ -51,12 +52,12 @@ export class CdpClient {
   }
 
   static async connect(url: string, timeoutMs = 10_000): Promise<CdpClient> {
-    const ws = new WebSocket(url, { perMessageDeflate: false, maxPayload: 256 * 1024 * 1024 });
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`CDP connect to ${url} timed out`)), timeoutMs);
-      ws.once("open", () => { clearTimeout(timer); resolve(); });
-      ws.once("error", (err) => { clearTimeout(timer); reject(err as Error); });
+    const ws = new WebSocket(url, {
+      perMessageDeflate: false,
+      maxPayload: 256 * 1024 * 1024,
+      handshakeTimeout: timeoutMs,
     });
+    await once(ws, "open");
     return new CdpClient(ws);
   }
 

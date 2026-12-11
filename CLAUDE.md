@@ -34,7 +34,7 @@ See `README.md` for the MCP tool list and `overleaf help` for the CLI commands.
 
 ## Auth & running
 
-Cookie capture is via a dedicated headless-ish Chrome profile, driven over the Chrome DevTools Protocol — `node dist/index.js login` opens a window pointing at `<OL_BASE_URL>/project`, user logs in normally (captcha / Google OAuth / ORCID / institutional SSO / 2FA all work because it's a real Chrome), cookie is read via `Network.getCookies` once the dashboard loads, persisted to `<configDir>/overleaf-mcp/cookie.json` (mode 0600). The same flow auto-triggers when a tool call hits a 302→/login or 401/403. Dedicated profile means we never touch the user's real Chrome and never trigger a macOS Keychain prompt for it. `OL_BASE_URL` defaults to `https://www.overleaf.com`; `OL_BROWSER` overrides the Chrome binary path; `OL_INSECURE=1` adds `--ignore-certificate-errors` for self-hosted CE with self-signed certs; `OL_CSRF` is optional (auto-discovered from `/project` HTML's `ol-csrfToken` meta).
+`getIdentity()` validates the stored session against `/project`. It refreshes on a missing session, a login redirect, or HTTP 401 from the dashboard. The CLI's explicit `login` uses the same browser flow and stores a replacement only after validation. For www.overleaf.com the fork uses Chrome's consent prompt and a temporary tab in the running browser. Unavailable Chrome, self-hosted instances and explicit browser settings use the dedicated profile. See the Authentication section in `README.md`.
 
 ## Tests
 

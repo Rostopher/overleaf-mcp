@@ -6,17 +6,16 @@
 // does its work, prints JSON to stdout, and exits. Diagnostics go to stderr
 // via the shared logger so stdout stays machine-parseable.
 //
-// Body-editing commands (edit_file / find_and_replace / accept / reject)
-// are intentionally not in this first batch — for projects with the Git
-// bridge enabled, plain `git push` is the better write path. The commands
-// here cover the read + review-panel surface: comments, tracked-change
-// listing, file reading, compile.
-//
 // Project selection: every project-scoped command accepts `--project <id>`.
 // When omitted, the id falls back to `OL_PROJECT` env var, then to the
 // persisted default set by `overleaf use <id>`.
 
 import { promises as fs } from "node:fs";
+import { parseArgs as parseOptions, type ParseArgsConfig } from "node:util";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createServer } from "./server.js";
 import os from "node:os";
 import path from "node:path";
 
@@ -29,7 +28,7 @@ import {
   fetchThreadsEnriched,
   fetchThreadsById,
   postThreadReply,
-  postThreadResolve,
+  setThreadState,
 } from "./tools/comments.js";
 import { runCompile, fetchOutputLog, summarizeErrors } from "./tools/compile.js";
 import {
@@ -38,6 +37,7 @@ import {
   memberMap,
   postAccept,
   rejectViaOt,
+  selectChanges,
   type FlatChange,
 } from "./tools/trackedChanges.js";
 import { logger } from "./util/logger.js";
@@ -127,8 +127,7 @@ async function saveCliConfig(cfg: Record<string, unknown>): Promise<void> {
   await fs.writeFile(file, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
 
-async function resolveProjectId(p: ParsedArgs): Promise<string> {
-  const fromFlag = flagStr(p, "project", "p");
+async function resolveProjectId(fromFlag?: string): Promise<string> {
   if (fromFlag) return fromFlag;
   if (process.env.OL_PROJECT) return process.env.OL_PROJECT;
   const cfg = await loadCliConfig();
@@ -177,7 +176,7 @@ async function cmdUse(p: ParsedArgs): Promise<void> {
 }
 
 async function cmdFiles(p: ParsedArgs): Promise<void> {
-  const pid = await resolveProjectId(p);
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const ap = await openProject(pid);
   try {
     const kind = flagStr(p, "kind") ?? "all";
@@ -193,7 +192,7 @@ async function cmdFiles(p: ParsedArgs): Promise<void> {
 }
 
 async function cmdRead(p: ParsedArgs): Promise<void> {
-  const pid = await resolveProjectId(p);
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const ap = await openProject(pid);
   try {
     const docPath = p.positional[0] ?? flagStr(p, "path") ?? ap.rootDocPath;
@@ -232,7 +231,7 @@ async function cmdRead(p: ParsedArgs): Promise<void> {
 }
 
 async function cmdComments(p: ParsedArgs): Promise<void> {
-  const pid = await resolveProjectId(p);
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const ap = await openProject(pid);
   try {
     const full = flagBool(p, "full", "f");
@@ -240,6 +239,7 @@ async function cmdComments(p: ParsedArgs): Promise<void> {
     if (!flagBool(p, "resolved", "include-resolved")) threads = threads.filter((t) => !t.resolved);
     const needle = flagStr(p, "path", "path-contains")?.toLowerCase();
     if (needle) threads = threads.filter((t) => (t.doc_path ?? "").toLowerCase().includes(needle));
+    if (!flagBool(p, "include-orphaned")) threads = threads.filter((t) => !t.orphaned);
     const payload = {
       schema_version: 1,
       exported_at: new Date().toISOString(),
@@ -260,7 +260,7 @@ async function cmdComments(p: ParsedArgs): Promise<void> {
 }
 
 async function cmdThread(p: ParsedArgs): Promise<void> {
-  const pid = await resolveProjectId(p);
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const threadId = p.positional[0];
   const reply = flagStr(p, "reply");
   const resolve = flagBool(p, "resolve");
@@ -276,12 +276,12 @@ async function cmdThread(p: ParsedArgs): Promise<void> {
       return;
     }
     if (resolve && threadId) {
-      await postThreadResolve(pid, threadId, true);
+      await setThreadState(ap, { thread_id: threadId }, "resolve");
       out({ ok: true, thread_id: threadId, action: "resolve" });
       return;
     }
     if (reopen && threadId) {
-      await postThreadResolve(pid, threadId, false);
+      await setThreadState(ap, { thread_id: threadId }, "reopen");
       out({ ok: true, thread_id: threadId, action: "reopen" });
       return;
     }
@@ -296,7 +296,7 @@ async function cmdThread(p: ParsedArgs): Promise<void> {
 }
 
 async function cmdChanges(p: ParsedArgs): Promise<void> {
-  const pid = await resolveProjectId(p);
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const ap = await openProject(pid);
   try {
     const ranges = await fetchAllRanges(pid);
@@ -324,23 +324,26 @@ async function cmdChanges(p: ParsedArgs): Promise<void> {
 }
 
 async function cmdAcceptReject(p: ParsedArgs, action: "accept" | "reject"): Promise<void> {
-  const pid = await resolveProjectId(p);
   const ids = p.positional.length ? p.positional : (flagStr(p, "ids") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  if (!ids.length) fail(`usage: overleaf ${action} <change-id> [more-ids...]`);
+  const kind = flagStr(p, "kind") ?? "any";
+  if (kind !== "any" && kind !== "insert" && kind !== "delete") fail("--kind expects insert or delete");
+  const selector = {
+    change_ids: ids.length ? ids : undefined, kind: kind as "any" | "insert" | "delete",
+    all: p.flags.get("all") === true, author_email: flagStr(p, "author", "author-email"),
+    path_contains: flagStr(p, "path", "path-contains"), text_contains: flagStr(p, "text", "text-contains"),
+  };
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const ap = await openProject(pid);
   try {
     const ranges = await fetchAllRanges(pid);
-    const pathMap = docPathById(ap);
+    const flat = flattenChanges(ranges, docPathById(ap), memberMap(ap));
+    const selection = selectChanges(flat, selector);
+    if (!selection.ok) throw new Error(selection.error);
+    const matches = selection.changes;
     if (action === "accept") {
-      const docByChange = new Map<string, string>();
-      for (const dr of ranges) for (const c of dr.ranges?.changes ?? []) docByChange.set(c.id, dr.id);
       const grouped = new Map<string, string[]>();
-      const unknown: string[] = [];
-      for (const cid of ids) {
-        const did = docByChange.get(cid);
-        if (!did) unknown.push(cid);
-        else grouped.set(did, [...(grouped.get(did) ?? []), cid]);
-      }
+      for (const c of matches) grouped.set(c.doc_id, [...(grouped.get(c.doc_id) ?? []), c.change_id]);
+      const unknown = selection.missing;
       let accepted = 0;
       for (const [docId, docIds] of grouped) {
         await postAccept(pid, docId, docIds);
@@ -348,9 +351,6 @@ async function cmdAcceptReject(p: ParsedArgs, action: "accept" | "reject"): Prom
       }
       out({ ok: true, accepted, docs: grouped.size, unknown });
     } else {
-      const flat = flattenChanges(ranges, pathMap, memberMap(ap));
-      const wanted = new Set(ids);
-      const matches = flat.filter((c) => wanted.has(c.change_id));
       const byDoc = new Map<string, FlatChange[]>();
       for (const c of matches) byDoc.set(c.doc_id, [...(byDoc.get(c.doc_id) ?? []), c]);
       let rejected = 0;
@@ -358,7 +358,7 @@ async function cmdAcceptReject(p: ParsedArgs, action: "accept" | "reject"): Prom
         await rejectViaOt(docId, list);
         rejected += list.length;
       }
-      out({ ok: true, rejected, docs: byDoc.size, missing: ids.filter((i) => !wanted.has(i) || !matches.some((m) => m.change_id === i)) });
+      out({ ok: true, rejected, docs: byDoc.size, missing: selection.missing });
     }
   } finally {
     closeProject();
@@ -366,11 +366,11 @@ async function cmdAcceptReject(p: ParsedArgs, action: "accept" | "reject"): Prom
 }
 
 async function cmdCompile(p: ParsedArgs): Promise<void> {
-  const pid = await resolveProjectId(p);
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const ap = await openProject(pid);
   try {
     const { result, summary } = await runCompile(pid, {
-      root_doc: flagStr(p, "root", "root-doc"),
+      root_doc: flagStr(p, "root", "root-doc") ?? ap.rootDocPath,
       draft: flagBool(p, "draft"),
       stop_on_first_error: flagBool(p, "stop-on-first-error"),
     });
@@ -396,7 +396,7 @@ async function cmdCompile(p: ParsedArgs): Promise<void> {
 }
 
 async function cmdInfo(p: ParsedArgs): Promise<void> {
-  const pid = await resolveProjectId(p);
+  const pid = await resolveProjectId(flagStr(p, "project", "p"));
   const ap = await openProject(pid);
   try {
     out({
@@ -423,9 +423,73 @@ async function cmdInfo(p: ParsedArgs): Promise<void> {
   }
 }
 
+// The CLI and MCP use the same registered handlers and input schemas. A linked
+// transport keeps the compile and label lookup in one project session.
+type Command = {
+  tool: string;
+  positional?: string[];
+  flags?: Record<string, [string, "string" | "boolean" | "number"]>;
+};
+const toolCommands: Record<string, Command> = {
+  history: { tool: "list_history", flags: { limit: ["limit", "number"], before: ["before", "number"], path: ["path_contains", "string"] } },
+  diff: { tool: "diff_file", positional: ["path"], flags: { from: ["from", "number"], to: ["to", "number"], context: ["context_lines", "number"] } },
+  search: { tool: "search_project", positional: ["query"], flags: { regex: ["regex", "boolean"], "case-sensitive": ["case_sensitive", "boolean"], path: ["path_contains", "string"], limit: ["max_results", "number"] } },
+  tracking: { tool: "set_track_changes", positional: ["on"] },
+  "label-pages": { tool: "label_pages", flags: { prefix: ["label_prefix", "string"], root: ["root_doc", "string"] } },
+  "create-project": { tool: "create_project", positional: ["name"], flags: { template: ["template", "string"] } },
+  "create-doc": { tool: "create_doc", positional: ["path"], flags: { content: ["content", "string"] } },
+  "create-folder": { tool: "create_folder", positional: ["path"] },
+  upload: { tool: "upload_file", positional: ["local_path", "path"] },
+  rename: { tool: "rename_entity", positional: ["path", "new_name"] },
+  move: { tool: "move_entity", positional: ["path", "to_folder"] },
+  delete: { tool: "delete_entity", positional: ["path"] },
+};
+
+async function runToolCommand(command: Command, argv: string[]): Promise<void> {
+  const scoped = command.tool !== "create_project";
+  const options: NonNullable<ParseArgsConfig["options"]> = scoped ? { project: { type: "string", short: "p" } } : {};
+  for (const [key, [, type]] of Object.entries(command.flags ?? {})) {
+    options[key] = { type: type === "boolean" ? "boolean" : "string" };
+  }
+  const { values, positionals } = parseOptions({ args: argv, options, allowPositionals: true });
+  const keys = command.positional ?? [];
+  if (positionals.length !== keys.length) throw new Error(`Expected arguments: ${keys.join(" ") || "(none)"}`);
+  const args: Record<string, unknown> = Object.fromEntries(keys.map((key, i) => [key, positionals[i]]));
+  for (const [key, [target, type]] of Object.entries(command.flags ?? {})) {
+    if (values[key] !== undefined) args[target] = type === "number" ? Number(values[key]) : values[key];
+  }
+  if (command.tool === "set_track_changes") {
+    if (args.on !== "on" && args.on !== "off") throw new Error("usage: overleaf tracking on|off");
+    args.on = args.on === "on";
+  }
+  if (command.tool === "upload_file") args.local_path = path.resolve(positionals[0]);
+  if (scoped) args.project_id = await resolveProjectId(values.project as string | undefined);
+  const server = createServer();
+  const client = new Client({ name: "overleaf-cli", version: "1" });
+  const [caller, service] = InMemoryTransport.createLinkedPair();
+  const call = async (name: string, input: Record<string, unknown>) => {
+    const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: input }, undefined, { timeout: 600000 }));
+    if (result.isError) throw new Error(result.content.map((c) => c.type === "text" ? c.text : "").join("\n"));
+    return result.structuredContent;
+  };
+  try {
+    await server.connect(service);
+    await client.connect(caller);
+    if (command.tool === "label_pages") {
+      await call("compile", { project_id: args.project_id, root_doc: args.root_doc });
+      delete args.root_doc;
+    }
+    out(await call(command.tool, args));
+  } finally {
+    closeProject();
+    await client.close();
+    await server.close();
+  }
+}
+
 // ---------- dispatch ----------
 
-const USAGE = `overleaf — CLI for Overleaf (read + review panel; use git for body edits)
+const USAGE = `overleaf — CLI for Overleaf projects
 
 usage: overleaf <command> [options]
 
@@ -445,7 +509,7 @@ docs:
   read [path] [-o file]     read a doc (default: project root doc); -o writes to file
 
 review panel:
-  comments [--resolved] [--path X] [--full] [-o out.json]
+  comments [--resolved] [--include-orphaned] [--path X] [--full] [-o out.json]
                            list comment threads; --full embeds message history
   thread <id>               read one thread's full message history
   thread <id> --reply "..." post a reply
@@ -455,7 +519,25 @@ review panel:
   accept <id...>            accept tracked changes (irreversible)
   reject <id...>            reject tracked changes (irreversible)
 
+history and search:
+  history [--path X] [--limit N] [--before timestamp]
+  diff <path> --from N --to N [--context N]
+  search <query> [--regex] [--case-sensitive] [--path X] [--limit N]
+
+project and files:
+  create-project <name> [--template none|example]
+  create-doc <path> [--content text]     create-folder <path>
+  upload <local-file> <project-path>    local file must be under OL_UPLOAD_DIRS
+  rename <path> <new-name>              move <path> <folder>
+  delete <path>                         deletes a file or folder
+
+tracking:
+  tracking on|off                       change your own tracking setting
+  accept/reject [--author email] [--path X] [--kind insert|delete] [--text X]
+                or --all
+
 build:
+  label-pages [--root main.tex] [--prefix tab:]    compile and list labels with pages
   compile [--root main.tex] [--draft] [--stop-on-first-error] [--log] [--log-out f]
 
 global flags: --project <id> / -p <id>, --out / -o <file>
@@ -468,8 +550,24 @@ export async function runCli(argv: string[]): Promise<number> {
     process.stdout.write(USAGE);
     return cmd ? 0 : 1;
   }
-  const p = parseArgs(argv.slice(3));
   try {
+    if (Object.hasOwn(toolCommands, cmd)) {
+      await runToolCommand(toolCommands[cmd], argv.slice(3));
+      return 0;
+    }
+    let p: ParsedArgs;
+    if (cmd === "accept" || cmd === "reject") {
+      const options: NonNullable<ParseArgsConfig["options"]> = { project: { type: "string", short: "p" }, all: { type: "boolean" } };
+      for (const key of ["ids", "kind", "author", "author-email", "path", "path-contains", "text", "text-contains"]) options[key] = { type: "string" };
+      const { positionals, values } = parseOptions({ args: argv.slice(3), options, allowPositionals: true });
+      if (positionals.length && values.ids !== undefined) throw new Error("Specify ids as arguments or with --ids");
+      for (const [key, value] of Object.entries(values)) {
+        if (typeof value === "string" && !value.trim()) throw new Error(`Empty --${key}`);
+      }
+      p = { positional: positionals, flags: new Map(Object.entries(values) as [string, string | true][]) };
+    } else {
+      p = parseArgs(argv.slice(3));
+    }
     switch (cmd) {
       case "projects": await cmdProjects(p); return 0;
       case "use": await cmdUse(p); return 0;

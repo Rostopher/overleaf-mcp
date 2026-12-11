@@ -17,7 +17,7 @@ The [`overleaf-workshop`](https://github.com/overleaf-workshop/overleaf-workshop
 
 ## Status
 
-Working end-to-end against `overleaf.com` — 17 tools, tracked-changes edits and review-panel comments both verified. Published on npm as [`@netique/overleaf-mcp`](https://www.npmjs.com/package/@netique/overleaf-mcp).
+This fork integrates the upstream v0.4.0 project, history, file, search, tracking and page tools. Run `overleaf help` for the CLI commands.
 
 ## Tools
 
@@ -31,15 +31,21 @@ Working end-to-end against `overleaf.com` — 17 tools, tracked-changes edits an
 | `edit_file` | Replaces a doc's contents. Computes a minimal diff via `diff-match-patch`, submits it as an OT operation, and adds `meta.tc` to request a pending Review-panel suggestion by default. It then re-reads the doc ranges and reports `tracked: true` only when the suggestion is confirmed; an expected-but-unconfirmed suggestion is a tool error. Pass `track: "off"` to request a direct edit or `track: "auto"` to honor the project's setting. `path` is optional — defaults to the root doc. |
 | `find_and_replace` | Surgical edit: replace one occurrence (or all, with `replace_all: true`) without re-emitting the rest of the doc. Ambiguous matches return line:col locations. It shares `edit_file`'s OT, tracking defaults, and post-edit range verification. |
 | `list_tracked_changes` | Enumerates every pending tracked-change suggestion across the open project, with author name + email, doc path, op kind (insert/delete), position, op text, change_id. Filter by `author_email`, `author_id_endswith`, `path_contains`, `kind`, `text_contains`, `limit`. |
-| `accept_changes` | Accepts one or more tracked changes by `change_id` (from `list_tracked_changes`). Multi-doc groups are batched automatically. Irreversible. |
-| `reject_changes` | Rejects one or more tracked changes by `change_id`. Implemented as `applyOtUpdate` with the inverse op + `u:true` (same pathway Overleaf's web client uses). Irreversible. |
-| `compile` | Triggers an Overleaf compile and returns a unified summary: `status`, `built_cleanly` (true iff PDF + successfully fetched log + zero LaTeX errors), `verification_complete`, `log_available`, `error_count`, `warning_count`, `first_errors` (sample), output files, and timings. Log-fetch failures fail closed instead of reporting a clean build. Pass `root_doc`, `draft`, `stop_on_first_error` to control. |
+| `accept_changes` | Accepts one or more tracked changes by ID, filters (author/path/kind/text), or `all: true` (from `list_tracked_changes`). Multi-doc groups are batched automatically. Irreversible. |
+| `reject_changes` | Rejects one or more tracked changes by ID, filters (author/path/kind/text), or `all: true`. Implemented as `applyOtUpdate` with the inverse op + `u:true` (same pathway Overleaf's web client uses). Irreversible. |
+| `compile` | Triggers an Overleaf compile and returns a unified summary: `status`, `built_cleanly` (true iff PDF + successfully fetched log + zero LaTeX errors), `verification_complete`, `page_count`, `log_available`, `error_count`, `warning_count`, `first_errors` (sample), output files, and timings. Log-fetch failures fail closed instead of reporting a clean build. Pass `root_doc`, `draft`, `stop_on_first_error` to control. |
 | `read_log` | Returns the full `output.log` from the most recent compile, with `!`-prefixed error lines surfaced at the top. Use when `compile`'s inline summary isn't enough context. |
-| `list_comments` | Lists review-panel comment threads with doc path, quoted text, author, latest-message preview. Supports `include_resolved`, `path_contains`, `full`. |
+| `list_comments` | Lists review-panel comment threads with doc path, quoted text, author, latest-message preview. Supports `include_orphaned`, `include_resolved`, `path_contains`, `full`. |
 | `read_comment_thread` | Returns the full message history of one thread. |
 | `reply_comment` | Posts a new message to an existing thread. |
 | `resolve_comment` | Marks a thread resolved. |
 | `reopen_comment` | Reopens a resolved thread. |
+| `list_history`, `diff_file` | View recent changes and compare two versions of a file. |
+| `search_project` | Search across project documents with plain text or regex. |
+| `set_track_changes` | Toggle tracking for the current user. |
+| `label_pages` | Read label numbers and pages from the last compile. The CLI `label-pages` compiles first. |
+| `create_project`, `create_doc`, `create_folder` | Create projects and add documents or folders. |
+| `upload_file`, `rename_entity`, `move_entity`, `delete_entity` | Manage project files. Local upload paths must be under MCP roots or `OL_UPLOAD_DIRS`. |
 
 ## Typical workflow
 

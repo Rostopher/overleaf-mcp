@@ -2,9 +2,10 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { asJson, olGet, olPostJson, expectOk } from "../api/http.js";
-import { docPathById, getActiveProject } from "../session/activeProject.js";
+import { docPathById, type ActiveProject } from "../session/activeProject.js";
 import type { CommentThread, ThreadsByIdResponse, RangesResponse } from "../api/commentTypes.js";
 import { logger } from "../util/logger.js";
+import { projectIdArg, projectTool } from "./project.js";
 
 export interface EnrichedThread {
   thread_id: string;
@@ -13,6 +14,10 @@ export interface EnrichedThread {
   quoted_text?: string;
   position?: number;
   resolved: boolean;
+  // No comment range in any doc points at this thread, typically because the
+  // doc it was on has been deleted. Overleaf's Review panel doesn't show these.
+  // (Deleting only the commented text keeps a zero-length range, not an orphan.)
+  orphaned: boolean;
   message_count: number;
   first_author?: string;
   last_updated?: number;
@@ -51,6 +56,7 @@ export function enrichThreads(
       quoted_text: anchor?.c,
       position: anchor?.p,
       resolved: Boolean(thread.resolved),
+      orphaned: !anchor,
       message_count: messages.length,
       first_author: authorName,
       last_updated: last?.timestamp ?? first?.timestamp,
@@ -79,17 +85,60 @@ export async function fetchThreadsEnriched(
 }
 
 const ListSchema = z.object({
+  project_id: projectIdArg,
   include_resolved: z
     .boolean()
     .default(false)
     .describe("Include already-resolved threads (default: false — show open threads only)."),
   path_contains: z.string().optional().describe("Filter to threads anchored in docs whose path contains this substring."),
   full: z.boolean().default(false).describe("Include full message history per thread instead of just a preview."),
+  include_orphaned: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Include orphaned threads, which no doc references any more, typically because their doc was deleted (default: false). " +
+        "Overleaf's Review panel hides these.",
+    ),
 });
 
 const ThreadIdSchema = z.object({
+  project_id: projectIdArg,
   thread_id: z.string().min(8).describe("The thread id, e.g. from list_comments."),
 });
+
+const ThreadStateSchema = ThreadIdSchema.extend({
+  doc_id: z
+    .string()
+    .min(8)
+    .optional()
+    .describe("Id of the doc the thread is anchored in (`doc_id` from list_comments). Looked up automatically if omitted."),
+});
+
+// Resolve/reopen are doc-scoped routes in Overleaf's web app
+// (`/project/:id/doc/:doc_id/thread/:thread_id/{resolve,reopen}`, see
+// review-panel/context/threads-context.tsx); the project-only form 404s.
+// An orphaned thread (its doc was deleted) is in no doc's ranges. The thread
+// routes still need a doc id, and any doc of the project works for them (the
+// doc-updater has no comment to touch), so fall back to the root doc.
+async function threadDocId(ap: ActiveProject, threadId: string): Promise<string> {
+  const ranges = await asJson<RangesResponse>(await olGet(`project/${ap.projectId}/ranges`), "GET /ranges");
+  for (const docRange of ranges) {
+    if (docRange.ranges?.comments?.some((c) => c.op.t === threadId)) return docRange.id;
+  }
+  const threads = await asJson<ThreadsByIdResponse>(await olGet(`project/${ap.projectId}/threads`), "GET /threads");
+  if (!threads[threadId]) throw new Error(`Thread '${threadId}' not found in this project. Check the id with list_comments.`);
+  const fallback = ap.rootDocId ?? ap.entities.find((e) => e.kind === "doc")?.id;
+  if (!fallback) throw new Error(`Thread '${threadId}' is orphaned and the project has no doc to address it through.`);
+  return fallback;
+}
+
+export async function setThreadState(ap: ActiveProject, args: { thread_id: string; doc_id?: string }, action: "resolve" | "reopen"): Promise<string> {
+  const projectId = ap.projectId;
+  const docId = args.doc_id ?? (await threadDocId(ap, args.thread_id));
+  const res = await olPostJson(`project/${projectId}/doc/${docId}/thread/${args.thread_id}/${action}`, {});
+  await expectOk(res, `POST /doc/${docId}/thread/${args.thread_id}/${action}`);
+  return docId;
+}
 
 const ReplySchema = ThreadIdSchema.extend({
   content: z.string().min(1).describe("The reply text to post in the thread."),
@@ -98,12 +147,6 @@ const ReplySchema = ThreadIdSchema.extend({
 export async function postThreadReply(projectId: string, threadId: string, content: string): Promise<void> {
   const res = await olPostJson(`project/${projectId}/thread/${threadId}/messages`, { content });
   await expectOk(res, `POST /thread/${threadId}/messages`);
-}
-
-export async function postThreadResolve(projectId: string, threadId: string, resolved: boolean): Promise<void> {
-  const action = resolved ? "resolve" : "reopen";
-  const res = await olPostJson(`project/${projectId}/thread/${threadId}/${action}`, {});
-  await expectOk(res, `POST /thread/${threadId}/${action}`);
 }
 
 export async function fetchThreadsById(projectId: string): Promise<ThreadsByIdResponse> {
@@ -123,26 +166,27 @@ export function registerComments(server: McpServer): void {
       inputSchema: ListSchema.shape,
       annotations: { readOnlyHint: true },
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open. Call open_project first." }], isError: true };
+    projectTool("read", async (args, ap) => {
       try {
         let threads = await fetchThreadsEnriched(ap.projectId, docPathById(ap), args.full);
         if (!args.include_resolved) threads = threads.filter((t) => !t.resolved);
+        const hiddenOrphans = args.include_orphaned ? 0 : threads.filter((t) => t.orphaned).length;
+        if (!args.include_orphaned) threads = threads.filter((t) => !t.orphaned);
         if (args.path_contains) {
           const needle = args.path_contains.toLowerCase();
           threads = threads.filter((t) => (t.doc_path ?? "").toLowerCase().includes(needle));
         }
+        const payload = { count: threads.length, ...(hiddenOrphans && { hidden_orphaned: hiddenOrphans }), threads };
         return {
-          content: [{ type: "text", text: JSON.stringify({ count: threads.length, threads }, null, 2) }],
-          structuredContent: { count: threads.length, threads },
+          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+          structuredContent: payload,
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         logger.error("list_comments failed", msg);
         return { content: [{ type: "text", text: `Failed to list comments: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -155,12 +199,9 @@ export function registerComments(server: McpServer): void {
       inputSchema: ThreadIdSchema.shape,
       annotations: { readOnlyHint: true },
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("read", async (args, ap) => {
       try {
-        const r = await olGet(`project/${ap.projectId}/threads`);
-        const all = await asJson<ThreadsByIdResponse>(r, "GET /threads");
+        const all = await fetchThreadsById(ap.projectId);
         const t = all[args.thread_id];
         if (!t) {
           return { content: [{ type: "text", text: `Thread '${args.thread_id}' not found in this project.` }], isError: true };
@@ -173,7 +214,7 @@ export function registerComments(server: McpServer): void {
         const msg = err instanceof Error ? err.message : String(err);
         return { content: [{ type: "text", text: `Failed to read thread: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 
   server.registerTool(
@@ -185,12 +226,9 @@ export function registerComments(server: McpServer): void {
         "The message appears immediately in Overleaf's review panel for collaborators.",
       inputSchema: ReplySchema.shape,
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("write", async (args, ap) => {
       try {
-        const res = await olPostJson(`project/${ap.projectId}/thread/${args.thread_id}/messages`, { content: args.content });
-        await expectOk(res, `POST /thread/${args.thread_id}/messages`);
+        await postThreadReply(ap.projectId, args.thread_id, args.content);
         return {
           content: [{ type: "text", text: `Posted reply (${args.content.length} chars) to thread ${args.thread_id}.` }],
           structuredContent: { thread_id: args.thread_id, content_length: args.content.length },
@@ -199,54 +237,51 @@ export function registerComments(server: McpServer): void {
         const msg = err instanceof Error ? err.message : String(err);
         return { content: [{ type: "text", text: `Failed to post reply: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 
   server.registerTool(
     "resolve_comment",
     {
       title: "Resolve a comment thread",
-      description: "Marks a thread as resolved. Use after addressing the comment (e.g. by editing the doc and replying).",
-      inputSchema: ThreadIdSchema.shape,
+      description:
+        "Marks a thread as resolved. Use after addressing the comment (e.g. by editing the doc and replying). Also works for orphaned threads. " +
+        "Pass `doc_id` from list_comments to skip a lookup round-trip.",
+      inputSchema: ThreadStateSchema.shape,
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("write", async (args, ap) => {
       try {
-        const res = await olPostJson(`project/${ap.projectId}/thread/${args.thread_id}/resolve`, {});
-        await expectOk(res, `POST /thread/${args.thread_id}/resolve`);
+        const docId = await setThreadState(ap, args, "resolve");
         return {
           content: [{ type: "text", text: `Resolved thread ${args.thread_id}.` }],
-          structuredContent: { thread_id: args.thread_id, resolved: true },
+          structuredContent: { thread_id: args.thread_id, doc_id: docId, resolved: true },
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { content: [{ type: "text", text: `Failed to resolve: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
 
   server.registerTool(
     "reopen_comment",
     {
       title: "Reopen a resolved comment thread",
-      description: "Reopens a previously-resolved thread.",
-      inputSchema: ThreadIdSchema.shape,
+      description: "Reopens a previously-resolved thread. Pass `doc_id` from list_comments to skip a lookup round-trip.",
+      inputSchema: ThreadStateSchema.shape,
     },
-    async (args) => {
-      const ap = getActiveProject();
-      if (!ap) return { content: [{ type: "text", text: "No project is open." }], isError: true };
+    projectTool("write", async (args, ap) => {
       try {
-        const res = await olPostJson(`project/${ap.projectId}/thread/${args.thread_id}/reopen`, {});
-        await expectOk(res, `POST /thread/${args.thread_id}/reopen`);
+        const docId = await setThreadState(ap, args, "reopen");
         return {
           content: [{ type: "text", text: `Reopened thread ${args.thread_id}.` }],
-          structuredContent: { thread_id: args.thread_id, resolved: false },
+          structuredContent: { thread_id: args.thread_id, doc_id: docId, resolved: false },
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { content: [{ type: "text", text: `Failed to reopen: ${msg}` }], isError: true };
       }
-    },
+    }),
   );
+
 }

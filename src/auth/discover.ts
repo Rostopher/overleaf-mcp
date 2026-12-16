@@ -1,6 +1,7 @@
 import type { Config } from "../config.js";
 import { logger } from "../util/logger.js";
-import { captureCookie, captureCookieFromMainChrome, MainChromeUnavailableError } from "./browserLogin.js";
+import { captureCookie, captureCookieFromMainChrome } from "./browserLogin.js";
+import { MainChromeUnavailableError } from "./chromeProfile.js";
 
 export async function browserLogin(config: Config): Promise<string> {
   // Custom servers and explicit browser settings retain their dedicated profile.

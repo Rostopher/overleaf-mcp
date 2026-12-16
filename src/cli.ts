@@ -495,6 +495,7 @@ usage: overleaf <command> [options]
 
 auth:
   login                     refresh the shared Overleaf sign-in through Chrome
+  login --main-chrome [--profile DIR]  save the sign-in from your everyday Chrome for the CLI
   logout --confirm          clear the stored cookie
   status                    show who you're logged in as
 

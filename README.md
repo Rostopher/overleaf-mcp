@@ -105,6 +105,12 @@ The session cookie lives in a plaintext file at `<configDir>/overleaf-mcp/cookie
 
 The locally installed `overleaf` CLI and MCP share a login cache. Normal commands try the saved session first. `overleaf status` checks it and `overleaf login` explicitly refreshes it.
 
+To reuse the Overleaf sign-in of your everyday Google Chrome, run `overleaf login --main-chrome`. If Chrome is not accepting connections, the CLI starts or raises Chrome and waits while you paste `chrome://inspect/#remote-debugging` into its address bar and turn on **Allow remote debugging**. Chrome does not let other programs open `chrome://` pages. Approve Chrome's connection prompt. The CLI then loads the Overleaf dashboard in a temporary tab of that profile; sign in there if Overleaf asks. It reads only the www.overleaf.com session cookie, closes the tab, verifies the session with Overleaf, and saves it to the login cache. Later commands, such as reading and replying to comments, resolving threads and editing text, use the cache even with Chrome closed. Unlike plain `overleaf login`, this command never falls back to the dedicated profile. If you use multiple Chrome profiles, pass the directory name or the complete **Profile Path** shown in `chrome://version` in the profile you use for Overleaf:
+
+```sh
+overleaf login --main-chrome --profile "Profile 1"
+```
+
 For `https://www.overleaf.com`, enable **Allow remote debugging** in `chrome://inspect/#remote-debugging` in your everyday Chrome. When the cache is missing or expires, approve the connection prompt. The CLI opens a temporary Overleaf tab in that browser. If Overleaf asks you to sign in, do so in the tab. The CLI closes its tab and verifies the session with Overleaf before replacing the cache. Subsequent commands use the cache even with Chrome closed. A denied or timed-out connection ends the attempt.
 
 If Chrome is unavailable or remote debugging is disabled, this fork opens its dedicated profile. Self-hosted instances, `OL_BROWSER`, and `OL_INSECURE=1` also use the dedicated profile.

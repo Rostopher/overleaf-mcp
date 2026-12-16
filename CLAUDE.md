@@ -34,7 +34,7 @@ See `README.md` for the MCP tool list and `overleaf help` for the CLI commands.
 
 ## Auth & running
 
-`getIdentity()` validates the stored session against `/project`. It refreshes on a missing session, a login redirect, or HTTP 401 from the dashboard. The CLI's explicit `login` uses the same browser flow and stores a replacement only after validation. For www.overleaf.com the fork uses Chrome's consent prompt and a temporary tab in the running browser. Unavailable Chrome, self-hosted instances and explicit browser settings use the dedicated profile. See the Authentication section in `README.md`.
+`getIdentity()` validates the stored session against `/project`. It refreshes on a missing session, a login redirect, or HTTP 401 from the dashboard. The CLI's explicit `login` uses the same browser flow and stores a replacement only after validation. For www.overleaf.com the fork uses Chrome's consent prompt and a temporary tab in the running browser. Unavailable Chrome, self-hosted instances and explicit browser settings use the dedicated profile. `login --main-chrome [--profile DIR]` always takes the sign-in from the selected everyday Chrome profile: it asks the user to enable remote debugging when needed and never falls back. Chrome accepts only web and file URLs (and plain `about:blank`) on its command line, so the profile tab is opened on the dashboard URL with a `#overleaf-cli-<uuid>` marker. See the Authentication section in `README.md`.
 
 ## Tests
 

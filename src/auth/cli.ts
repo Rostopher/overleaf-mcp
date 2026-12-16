@@ -2,11 +2,14 @@
 // MCP stdio server boots. `login` explicitly refreshes the shared session.
 
 import { stdin, stdout } from "node:process";
+import { parseArgs } from "node:util";
 
 import { loadConfig } from "../config.js";
 import { getIdentity, validateCookie, clearIdentity } from "../session/identity.js";
 import { OverleafAuthError } from "../api/errors.js";
 import { clearStored, loadStored, cookieFilePath } from "./cookieStore.js";
+import { captureCookieFromChromeProfile } from "./browserLogin.js";
+import { selectChromeProfile } from "./chromeProfile.js";
 
 function writeOut(line: string): void {
   stdout.write(`${line}\n`);
@@ -16,9 +19,16 @@ function hostOf(baseUrl: string): string {
   return new URL(baseUrl).host;
 }
 
-async function runLogin(): Promise<number> {
+async function runLogin(argv: string[]): Promise<number> {
+  const { values } = parseArgs({ args: argv, options: { "main-chrome": { type: "boolean" }, profile: { type: "string" } } });
+  if (values.profile !== undefined && !values["main-chrome"]) throw new Error("Use --profile with --main-chrome.");
   const config = loadConfig();
-  const id = await getIdentity(true);
+  // --main-chrome always takes the sign-in from the everyday Chrome profile.
+  // Plain `login` may fall back to the dedicated profile.
+  const capture = values["main-chrome"]
+    ? async () => captureCookieFromChromeProfile(await selectChromeProfile(values.profile))
+    : undefined;
+  const id = await getIdentity(true, capture);
   writeOut(`logged in as ${id.userEmail || id.userId} on ${hostOf(config.baseUrl)}`);
   writeOut(`saved to ${cookieFilePath()}`);
   return 0;
@@ -70,7 +80,7 @@ export async function maybeRunCli(argv: string[]): Promise<boolean> {
   if (cmd !== "login" && cmd !== "logout" && cmd !== "status") return false;
   let code = 0;
   try {
-    if (cmd === "login") code = await runLogin();
+    if (cmd === "login") code = await runLogin(argv.slice(3));
     else if (cmd === "logout") code = await runLogout(argv);
     else code = await runStatus();
   } catch (err) {

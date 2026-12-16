@@ -19,6 +19,25 @@ The [`overleaf-workshop`](https://github.com/overleaf-workshop/overleaf-workshop
 
 This fork integrates the upstream v0.4.0 project, history, file, search, tracking and page tools. Run `overleaf help` for the CLI commands.
 
+## Agent skill
+
+The [Overleaf skill](skills/overleaf/SKILL.md) covers everyday CLI and MCP operations and collaborative manuscript review. For example, ask your agent to “pull the comments I added in Overleaf, apply them to the local draft, and tell me which passages changed.” The skill directory is included in the npm package as well as the source checkout.
+
+After the CLI setup below, install the whole `skills/overleaf` directory on each device so its review reference is available. For agents that discover `~/.agents/skills`, run this from the repository root on macOS or Linux:
+
+```sh
+mkdir -p ~/.agents/skills/overleaf
+cp -R skills/overleaf/. ~/.agents/skills/overleaf/
+```
+
+In PowerShell:
+
+```powershell
+$skillDir = Join-Path $env:USERPROFILE '.agents/skills/overleaf'
+New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
+Copy-Item -Path 'skills/overleaf/*' -Destination $skillDir -Recurse -Force
+```
+
 ## Tools
 
 | Tool | Description |

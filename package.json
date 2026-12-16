@@ -9,6 +9,7 @@
   },
   "files": [
     "dist",
+    "skills/overleaf",
     "README.md",
     "LICENSE"
   ],
